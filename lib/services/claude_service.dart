@@ -9,28 +9,36 @@ import '../models/group.dart';
 /// The class is kept as [ClaudeService] so no provider/import renames are needed.
 class ClaudeService {
   GenerativeModel _model({bool vision = false}) => GenerativeModel(
-        model: AppConstants.geminiModel,
-        apiKey: AppConstants.geminiApiKey,
-        generationConfig: GenerationConfig(
-          responseMimeType: 'application/json',
-          temperature: 0.1,
-        ),
-      );
+    model: AppConstants.geminiModel,
+    apiKey: AppConstants.geminiApiKey,
+    generationConfig: GenerationConfig(
+      responseMimeType: 'application/json',
+      temperature: 0.1,
+    ),
+  );
 
   // ---------------------------------------------------------------------------
   // Core call
   // ---------------------------------------------------------------------------
 
-  Future<String> _generate(String prompt,
-      {DataPart? imagePart, int retries = 0}) async {
-    final parts = <Part>[
-      if (imagePart != null) imagePart,
-      TextPart(prompt),
-    ];
+  Future<String> _generate(
+    String prompt, {
+    DataPart? imagePart,
+    int retries = 0,
+  }) async {
+    final apiKey = AppConstants.geminiApiKey;
+    if (apiKey.isEmpty) {
+      throw Exception(
+        'Gemini API key is not configured. Please add GEMINI_API_KEY to your .env file.',
+      );
+    }
+
+    final parts = <Part>[if (imagePart != null) imagePart, TextPart(prompt)];
 
     try {
-      final response = await _model(vision: imagePart != null)
-          .generateContent([Content.multi(parts)]);
+      final response = await _model(
+        vision: imagePart != null,
+      ).generateContent([Content.multi(parts)]);
       final text = response.text;
       if (text == null || text.isEmpty) {
         throw Exception('Empty response from Gemini');
@@ -49,14 +57,17 @@ class ClaudeService {
   // OCR — parse bill image
   // ---------------------------------------------------------------------------
 
-  Future<({
-    String restaurant,
-    List<BillItem> items,
-    double subtotal,
-    double gstPercent,
-    double serviceChargePercent,
-    double total,
-  })> parseBillImage(String imageBase64) async {
+  Future<
+    ({
+      String restaurant,
+      List<BillItem> items,
+      double subtotal,
+      double gstPercent,
+      double serviceChargePercent,
+      double total,
+    })
+  >
+  parseBillImage(String imageBase64) async {
     const prompt = '''
 You are a bill parsing assistant. Extract all line items from this restaurant bill image.
 Return ONLY valid JSON in this exact format, no other text:
@@ -84,8 +95,9 @@ If a field is not visible, use null. Currency in INR.
       json = jsonDecode(raw) as Map<String, dynamic>;
     } catch (_) {
       raw = await _generate(
-          '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.',
-          imagePart: imagePart);
+        '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.',
+        imagePart: imagePart,
+      );
       raw = _extractJson(raw);
       json = jsonDecode(raw) as Map<String, dynamic>;
     }
@@ -94,7 +106,10 @@ If a field is not visible, use null. Currency in INR.
     final items = itemsJson
         .asMap()
         .entries
-        .map((e) => BillItem.fromJson(e.value as Map<String, dynamic>, 'i${e.key}'))
+        .map(
+          (e) =>
+              BillItem.fromJson(e.value as Map<String, dynamic>, 'i${e.key}'),
+        )
         .toList();
 
     return (
@@ -112,7 +127,8 @@ If a field is not visible, use null. Currency in INR.
   // NL Split Engine
   // ---------------------------------------------------------------------------
 
-  Future<({List<SplitEntry> splits, String explanation})> parseSplitInstruction({
+  Future<({List<SplitEntry> splits, String explanation})>
+  parseSplitInstruction({
     required List<BillItem> billItems,
     required List<String> members,
     required String instruction,
@@ -122,7 +138,8 @@ If a field is not visible, use null. Currency in INR.
     final billJson = jsonEncode(billItems.map((i) => i.toJson()).toList());
     final membersStr = members.join(', ');
 
-    final prompt = '''
+    final prompt =
+        '''
 You are a bill-splitting assistant. Given a restaurant bill and a split instruction, return per-person amounts.
 
 Bill items: $billJson
@@ -148,42 +165,42 @@ Amounts must sum to ${billTotal.toStringAsFixed(2)}. Round to 2 decimal places.
       json = jsonDecode(raw) as Map<String, dynamic>;
     } catch (_) {
       raw = await _generate(
-          '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.');
+        '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.',
+      );
       raw = _extractJson(raw);
       json = jsonDecode(raw) as Map<String, dynamic>;
     }
 
     final splitsJson = json['splits'] as List<dynamic>;
-    final splits =
-        splitsJson.map((s) => SplitEntry.fromJson(s as Map<String, dynamic>)).toList();
+    final splits = splitsJson
+        .map((s) => SplitEntry.fromJson(s as Map<String, dynamic>))
+        .toList();
 
     final sum = splits.fold(0.0, (acc, s) => acc + s.amount);
     if ((sum - billTotal).abs() > 1.0) {
       throw Exception(
-          'Split amounts do not sum to bill total (got $sum, expected $billTotal)');
+        'Split amounts do not sum to bill total (got $sum, expected $billTotal)',
+      );
     }
 
-    return (
-      splits: splits,
-      explanation: json['explanation'] as String? ?? '',
-    );
+    return (splits: splits, explanation: json['explanation'] as String? ?? '');
   }
 
   // ---------------------------------------------------------------------------
   // Conflict Detection
   // ---------------------------------------------------------------------------
 
-  Future<({
-    bool isConflict,
-    String? disputedItem,
-    List<ConflictOption>? options,
-  })> detectConflict({
+  Future<
+    ({bool isConflict, String? disputedItem, List<ConflictOption>? options})
+  >
+  detectConflict({
     required String message,
     required List<SplitEntry> currentSplit,
   }) async {
     final splitJson = jsonEncode(currentSplit.map((s) => s.toJson()).toList());
 
-    final prompt = '''
+    final prompt =
+        '''
 You are monitoring a group chat for bill disputes.
 Latest message: "$message"
 Current split: $splitJson

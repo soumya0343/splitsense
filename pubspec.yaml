@@ -22,9 +22,10 @@ dependencies:
   http: ^1.2.0
   flutter_dotenv: ^5.1.0
 
-  # Camera
+  # Camera + image picking
   camera: ^0.10.5+9
   image: ^4.1.0
+  image_picker: ^1.0.7
 
   # Voice
   speech_to_text: ^6.6.0

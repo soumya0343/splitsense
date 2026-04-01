@@ -51,6 +51,8 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>SplitSense uses your camera to scan restaurant bills.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>SplitSense needs access to your photos to upload a bill image.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>SplitSense uses your microphone for voice split instructions.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
