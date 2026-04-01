@@ -1,82 +1,48 @@
 import 'dart:convert';
-import 'package:http/http.dart' as http;
+import 'package:google_generative_ai/google_generative_ai.dart';
 import '../core/constants.dart';
 import '../models/bill_item.dart';
 import '../models/split_entry.dart';
 import '../models/group.dart';
 
+/// All AI calls — previously Claude, now Gemini 1.5 Flash.
+/// The class is kept as [ClaudeService] so no provider/import renames are needed.
 class ClaudeService {
+  GenerativeModel _model({bool vision = false}) => GenerativeModel(
+        model: AppConstants.geminiModel,
+        apiKey: AppConstants.geminiApiKey,
+        generationConfig: GenerationConfig(
+          responseMimeType: 'application/json',
+          temperature: 0.1,
+        ),
+      );
+
   // ---------------------------------------------------------------------------
-  // Core API call
+  // Core call
   // ---------------------------------------------------------------------------
 
-  Future<String> _callClaude({
-    required String prompt,
-    String? imageBase64,
-    String? imageMediaType,
-    int retries = 0,
-  }) async {
-    final content = <Map<String, dynamic>>[];
+  Future<String> _generate(String prompt,
+      {DataPart? imagePart, int retries = 0}) async {
+    final parts = <Part>[
+      if (imagePart != null) imagePart,
+      TextPart(prompt),
+    ];
 
-    if (imageBase64 != null) {
-      content.add({
-        'type': 'image',
-        'source': {
-          'type': 'base64',
-          'media_type': imageMediaType ?? 'image/jpeg',
-          'data': imageBase64,
-        },
-      });
-    }
-
-    content.add({'type': 'text', 'text': prompt});
-
-    late http.Response response;
     try {
-      response = await http
-          .post(
-            Uri.parse(AppConstants.claudeApiUrl),
-            headers: {
-              'x-api-key': AppConstants.claudeApiKey,
-              'anthropic-version': AppConstants.anthropicVersion,
-              'content-type': 'application/json',
-            },
-            body: jsonEncode({
-              'model': AppConstants.claudeModel,
-              'max_tokens': 1024,
-              'messages': [
-                {'role': 'user', 'content': content},
-              ],
-            }),
-          )
-          .timeout(AppConstants.apiTimeout);
+      final response = await _model(vision: imagePart != null)
+          .generateContent([Content.multi(parts)]);
+      final text = response.text;
+      if (text == null || text.isEmpty) {
+        throw Exception('Empty response from Gemini');
+      }
+      return text;
     } catch (e) {
       if (retries < AppConstants.apiMaxRetries) {
         await Future.delayed(Duration(milliseconds: 500 * (retries + 1)));
-        return _callClaude(
-            prompt: prompt,
-            imageBase64: imageBase64,
-            imageMediaType: imageMediaType,
-            retries: retries + 1);
+        return _generate(prompt, imagePart: imagePart, retries: retries + 1);
       }
-      throw Exception('Network error: $e');
+      rethrow;
     }
-
-    if (response.statusCode == 429 && retries < AppConstants.apiMaxRetries) {
-      await Future.delayed(Duration(seconds: 2 * (retries + 1)));
-      return _callClaude(
-          prompt: prompt,
-          imageBase64: imageBase64,
-          imageMediaType: imageMediaType,
-          retries: retries + 1);
-    }
-
-    if (response.statusCode != 200) {
-      throw Exception('Claude API error ${response.statusCode}: ${response.body}');
-    }
-
-    final data = jsonDecode(response.body) as Map<String, dynamic>;
-    return (data['content'] as List).first['text'] as String;
   }
 
   // ---------------------------------------------------------------------------
@@ -107,16 +73,19 @@ Return ONLY valid JSON in this exact format, no other text:
 If a field is not visible, use null. Currency in INR.
 ''';
 
-    String raw = await _callClaude(prompt: prompt, imageBase64: imageBase64);
+    final imageBytes = base64Decode(imageBase64);
+    final imagePart = DataPart('image/jpeg', imageBytes);
+
+    String raw = await _generate(prompt, imagePart: imagePart);
     raw = _extractJson(raw);
 
     late Map<String, dynamic> json;
     try {
       json = jsonDecode(raw) as Map<String, dynamic>;
     } catch (_) {
-      // Retry once with stricter prompt
-      final strict = '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.';
-      raw = await _callClaude(prompt: strict, imageBase64: imageBase64);
+      raw = await _generate(
+          '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.',
+          imagePart: imagePart);
       raw = _extractJson(raw);
       json = jsonDecode(raw) as Map<String, dynamic>;
     }
@@ -133,7 +102,8 @@ If a field is not visible, use null. Currency in INR.
       items: items,
       subtotal: (json['subtotal'] as num?)?.toDouble() ?? 0.0,
       gstPercent: (json['gst_percent'] as num?)?.toDouble() ?? 0.0,
-      serviceChargePercent: (json['service_charge_percent'] as num?)?.toDouble() ?? 0.0,
+      serviceChargePercent:
+          (json['service_charge_percent'] as num?)?.toDouble() ?? 0.0,
       total: (json['total'] as num?)?.toDouble() ?? 0.0,
     );
   }
@@ -170,28 +140,27 @@ Return ONLY valid JSON, no other text:
 Amounts must sum to ${billTotal.toStringAsFixed(2)}. Round to 2 decimal places.
 ''';
 
-    String raw = await _callClaude(prompt: prompt);
+    String raw = await _generate(prompt);
     raw = _extractJson(raw);
 
     late Map<String, dynamic> json;
     try {
       json = jsonDecode(raw) as Map<String, dynamic>;
     } catch (_) {
-      final strict = '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.';
-      raw = await _callClaude(prompt: strict);
+      raw = await _generate(
+          '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.');
       raw = _extractJson(raw);
       json = jsonDecode(raw) as Map<String, dynamic>;
     }
 
     final splitsJson = json['splits'] as List<dynamic>;
-    final splits = splitsJson
-        .map((s) => SplitEntry.fromJson(s as Map<String, dynamic>))
-        .toList();
+    final splits =
+        splitsJson.map((s) => SplitEntry.fromJson(s as Map<String, dynamic>)).toList();
 
-    // Validate sum ≈ total
     final sum = splits.fold(0.0, (acc, s) => acc + s.amount);
     if ((sum - billTotal).abs() > 1.0) {
-      throw Exception('Split amounts do not sum to bill total (got $sum, expected $billTotal)');
+      throw Exception(
+          'Split amounts do not sum to bill total (got $sum, expected $billTotal)');
     }
 
     return (
@@ -234,7 +203,7 @@ If no conflict, return: { "is_conflict": false }
 Return ONLY valid JSON, no other text.
 ''';
 
-    String raw = await _callClaude(prompt: prompt);
+    String raw = await _generate(prompt);
     raw = _extractJson(raw);
     final json = jsonDecode(raw) as Map<String, dynamic>;
 
@@ -245,8 +214,7 @@ Return ONLY valid JSON, no other text.
     final optionsJson = (json['options'] as List<dynamic>?) ?? [];
     final options = optionsJson.map((o) {
       final oMap = o as Map<String, dynamic>;
-      final newSplitsJson = (oMap['new_splits'] as List<dynamic>?) ?? [];
-      final newSplits = newSplitsJson
+      final newSplits = ((oMap['new_splits'] as List<dynamic>?) ?? [])
           .map((s) => SplitEntry.fromJson(s as Map<String, dynamic>))
           .toList();
       return ConflictOption(
@@ -267,7 +235,6 @@ Return ONLY valid JSON, no other text.
   // Helpers
   // ---------------------------------------------------------------------------
 
-  /// Strips markdown code fences if Claude wraps the JSON in ```json ... ```
   String _extractJson(String raw) {
     final trimmed = raw.trim();
     if (trimmed.startsWith('```')) {

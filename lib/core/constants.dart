@@ -1,11 +1,9 @@
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 
 class AppConstants {
-  // Claude API
-  static String get claudeApiKey => dotenv.env['CLAUDE_API_KEY'] ?? '';
-  static const String claudeApiUrl = 'https://api.anthropic.com/v1/messages';
-  static const String claudeModel = 'claude-sonnet-4-20250514';
-  static const String anthropicVersion = '2023-06-01';
+  // Gemini API
+  static String get geminiApiKey => dotenv.env['GEMINI_API_KEY'] ?? '';
+  static const String geminiModel = 'gemini-1.5-flash';
 
   // UPI schemes
   static const List<String> upiSchemes = ['upi'];

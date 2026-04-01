@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/seed_data.dart';
 import '../../core/extensions.dart';
@@ -45,8 +46,11 @@ class _SettleScreenState extends ConsumerState<SettleScreen> {
                         padding: const EdgeInsets.all(16),
                         itemCount: _transactions.length,
                         separatorBuilder: (_, __) => const SizedBox(height: 8),
-                        itemBuilder: (ctx, i) =>
-                            _buildTransactionTile(_transactions[i], i, cs),
+                        itemBuilder: (ctx, i) => _buildTransactionTile(
+                                _transactions[i], i, cs)
+                            .animate()
+                            .fadeIn(delay: Duration(milliseconds: i * 80))
+                            .slideY(begin: 0.2, duration: 300.ms),
                       ),
               ),
             ],
