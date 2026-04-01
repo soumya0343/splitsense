@@ -1,0 +1,61 @@
+name: splitsense
+description: AI-powered group bill splitting with OCR, NL split engine, and UPI settlement.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.10.1
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Navigation
+  go_router: ^13.0.0
+
+  # State management
+  flutter_riverpod: ^2.5.0
+  riverpod_annotation: ^2.3.0
+
+  # AI + HTTP
+  http: ^1.2.0
+  flutter_dotenv: ^5.1.0
+
+  # Camera
+  camera: ^0.10.5+9
+  image: ^4.1.0
+
+  # Voice
+  speech_to_text: ^6.6.0
+
+  # UPI payments
+  url_launcher: ^6.2.0
+
+  # Local storage
+  shared_preferences: ^2.2.0
+
+  # Animations
+  lottie: ^3.1.0
+  flutter_animate: ^4.5.0
+
+  # Notifications
+  flutter_local_notifications: ^17.0.0
+
+  # Utilities
+  uuid: ^4.3.0
+  intl: ^0.19.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  riverpod_generator: ^2.3.0
+  build_runner: ^2.4.0
+  flutter_lints: ^3.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - .env
+    - assets/lottie/scan.json
+    - assets/lottie/confetti.json
