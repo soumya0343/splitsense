@@ -7,6 +7,14 @@ import '../models/trust_score.dart';
 class SeedData {
   static const List<String> members = ['Rahul', 'Priya', 'Dev', 'Ankit', 'Meera'];
 
+  static const Map<String, String> memberVpas = {
+    'Rahul': 'rahul@paytm',
+    'Priya': 'priya@gpay',
+    'Dev': 'dev@gpay',
+    'Ankit': 'ankit@phonepe',
+    'Meera': 'meera@paytm',
+  };
+
   static List<BillItem> get billItems => [
         BillItem(id: 'i1', name: 'Fish Curry', quantity: 2, unitPrice: 280, total: 560, assignedTo: ['Rahul', 'Priya']),
         BillItem(id: 'i2', name: 'Prawn Masala', quantity: 1, unitPrice: 420, total: 420, assignedTo: ['Dev']),

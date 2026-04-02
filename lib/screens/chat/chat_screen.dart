@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:speech_to_text/speech_to_text.dart';
-import '../../core/seed_data.dart';
 import '../../core/extensions.dart';
 import '../../models/group.dart';
 import '../../models/split_entry.dart';
+import '../../providers/group_provider.dart';
 import '../../providers/split_provider.dart';
 
 class ChatScreen extends ConsumerStatefulWidget {
@@ -15,23 +15,18 @@ class ChatScreen extends ConsumerStatefulWidget {
 }
 
 class _ChatScreenState extends ConsumerState<ChatScreen> {
-  late Group _group;
   final _controller = TextEditingController();
   final _scrollController = ScrollController();
   bool _isProcessing = false;
 
-  // Voice input
   final _stt = SpeechToText();
   bool _sttAvailable = false;
   bool _isListening = false;
   static const _silenceTimeout = Duration(milliseconds: 1500);
 
-  static const String _currentUser = 'Rahul';
-
   @override
   void initState() {
     super.initState();
-    _group = SeedData.buildGroup();
     _initStt();
   }
 
@@ -48,72 +43,86 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     super.dispose();
   }
 
+  String get _currentUser {
+    return ref.read(groupProvider).value?.members.first ?? 'Me';
+  }
+
   double get _runningBalance {
-    final splits = _group.messages
-        .where((m) => m.type == MessageType.splitAnnouncement && m.splits != null)
-        .expand((m) => m.splits!)
-        .toList();
-    if (splits.isEmpty) return 0;
-    final mySplit = splits.lastWhere(
-      (s) => s.personName == _currentUser,
-      orElse: () => const SplitEntry(personName: '', amount: 0, items: []),
-    );
-    return mySplit.amount;
+    final messages = ref.read(groupProvider).value?.messages ?? [];
+    for (final msg in messages.reversed) {
+      if (msg.type == MessageType.splitAnnouncement && msg.splits != null) {
+        final entry = msg.splits!.where((s) => s.personName == _currentUser);
+        if (entry.isNotEmpty) return entry.first.amount;
+      }
+    }
+    return 0;
   }
 
   @override
   Widget build(BuildContext context) {
+    final groupAsync = ref.watch(groupProvider);
     final cs = Theme.of(context).colorScheme;
-    final balance = _runningBalance;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(_group.name),
-        actions: [
-          if (balance > 0)
-            Container(
-              margin: const EdgeInsets.only(right: 12),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: cs.errorContainer,
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: Text(
-                'You owe ${balance.toRupeesConcise()}',
-                style: TextStyle(
-                    color: cs.onErrorContainer,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600),
-              ),
-            ),
-        ],
-      ),
-      body: Column(
-        children: [
-          Expanded(
-            child: ListView.builder(
-              controller: _scrollController,
-              padding: const EdgeInsets.all(12),
-              itemCount: _group.messages.length,
-              itemBuilder: (ctx, i) => _buildMessage(_group.messages[i], cs),
-            ),
+
+    return groupAsync.when(
+      loading: () => const Scaffold(body: Center(child: CircularProgressIndicator())),
+      error: (e, _) => Scaffold(body: Center(child: Text(e.toString()))),
+      data: (group) {
+        final balance = _runningBalance;
+        return Scaffold(
+          appBar: AppBar(
+            title: Text(group.name),
+            actions: [
+              if (balance > 0)
+                Container(
+                  margin: const EdgeInsets.only(right: 12),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: cs.errorContainer,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    'You owe ${balance.toRupeesConcise()}',
+                    style: TextStyle(
+                        color: cs.onErrorContainer,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600),
+                  ),
+                ),
+            ],
           ),
-          if (_isProcessing)
-            LinearProgressIndicator(
-              backgroundColor: cs.surfaceContainerHigh,
-              color: cs.primary,
-            ),
-          _buildInputBar(cs),
-        ],
-      ),
+          body: Column(
+            children: [
+              Expanded(
+                child: ListView.builder(
+                  controller: _scrollController,
+                  padding: const EdgeInsets.all(12),
+                  itemCount: group.messages.length,
+                  itemBuilder: (ctx, i) =>
+                      _buildMessage(group.messages[i], group, cs),
+                ),
+              ),
+              if (_isProcessing)
+                LinearProgressIndicator(
+                  backgroundColor: cs.surfaceContainerHigh,
+                  color: cs.primary,
+                ),
+              _buildInputBar(group, cs),
+            ],
+          ),
+        );
+      },
     );
   }
 
-  Widget _buildMessage(ChatMessage msg, ColorScheme cs) {
+  Widget _buildMessage(ChatMessage msg, Group group, ColorScheme cs) {
     switch (msg.type) {
       case MessageType.splitAnnouncement:
-        return _buildSplitCard(msg, cs);
+        return _buildSplitCard(msg, group, cs);
       case MessageType.conflict:
         return _buildConflictCard(msg, cs);
+      case MessageType.resolution:
+        return _buildResolutionBanner(msg, cs);
       default:
         return _buildBubble(msg, cs);
     }
@@ -180,9 +189,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
   }
 
-  Widget _buildSplitCard(ChatMessage msg, ColorScheme cs) {
+  Widget _buildSplitCard(ChatMessage msg, Group group, ColorScheme cs) {
+    final approvals = msg.approvals;
+    final isFinalized = msg.isFinalized;
+
     return Card(
-      color: cs.primaryContainer.withAlpha(100),
+      color: isFinalized
+          ? cs.primaryContainer.withAlpha(60)
+          : cs.primaryContainer.withAlpha(100),
       margin: const EdgeInsets.symmetric(vertical: 8),
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -191,15 +205,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           children: [
             Row(
               children: [
-                Icon(Icons.receipt_long, color: cs.primary, size: 20),
+                Icon(
+                  isFinalized ? Icons.check_circle : Icons.receipt_long,
+                  color: cs.primary,
+                  size: 20,
+                ),
                 const SizedBox(width: 8),
-                Text('Split created',
-                    style: TextStyle(
-                        fontWeight: FontWeight.bold, color: cs.primary)),
+                Text(
+                  isFinalized ? 'Split finalized' : 'Split proposed',
+                  style: TextStyle(
+                      fontWeight: FontWeight.bold, color: cs.primary),
+                ),
                 const Spacer(),
                 Text(msg.createdAt.timeAgo,
-                    style:
-                        TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+                    style: TextStyle(
+                        fontSize: 11, color: cs.onSurfaceVariant)),
               ],
             ),
             const SizedBox(height: 12),
@@ -223,11 +243,170 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           style: TextStyle(
                               fontWeight: FontWeight.bold,
                               color: cs.primary)),
+                      if (approvals != null) ...[
+                        const SizedBox(width: 8),
+                        _approvalIcon(approvals[s.personName], cs),
+                      ],
                     ],
                   ),
                 )),
+            // Approval buttons — only show if not yet finalized and this user hasn't voted
+            if (approvals != null && !isFinalized) ...[
+              const Divider(height: 20),
+              if (approvals[_currentUser] == null) ...[
+                Text('Do you approve this split?',
+                    style: TextStyle(
+                        fontSize: 13, color: cs.onSurfaceVariant)),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: () => ref
+                            .read(groupProvider.notifier)
+                            .recordApproval(msg.id, _currentUser, true),
+                        icon: const Icon(Icons.thumb_up_outlined, size: 16),
+                        label: const Text('Approve'),
+                        style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, 36)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () =>
+                            _showObjectionSheet(msg.id, msg.splits ?? [], group),
+                        icon: const Icon(Icons.thumb_down_outlined, size: 16),
+                        label: const Text('Object'),
+                        style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(0, 36)),
+                      ),
+                    ),
+                  ],
+                ),
+              ] else
+                Text(
+                  approvals[_currentUser] == true
+                      ? 'You approved this split'
+                      : 'You objected to this split',
+                  style: TextStyle(
+                      fontSize: 13,
+                      color: approvals[_currentUser] == true
+                          ? cs.primary
+                          : cs.error,
+                      fontStyle: FontStyle.italic),
+                ),
+              const SizedBox(height: 4),
+              _buildApprovalSummary(approvals, group.members, cs),
+            ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _approvalIcon(bool? approved, ColorScheme cs) {
+    if (approved == null) {
+      return Icon(Icons.hourglass_empty, size: 16, color: cs.onSurfaceVariant);
+    }
+    return Icon(
+      approved ? Icons.check_circle : Icons.cancel,
+      size: 16,
+      color: approved ? cs.primary : cs.error,
+    );
+  }
+
+  Widget _buildApprovalSummary(
+      Map<String, bool?> approvals, List<String> members, ColorScheme cs) {
+    final approved = approvals.values.where((v) => v == true).length;
+    final objected = approvals.values.where((v) => v == false).length;
+    final pending = approvals.values.where((v) => v == null).length;
+    return Text(
+      '$approved approved · $objected objected · $pending pending',
+      style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+    );
+  }
+
+  void _showObjectionSheet(
+      String messageId, List<SplitEntry> splits, Group group) {
+    final controller = TextEditingController();
+    final cs = Theme.of(context).colorScheme;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.fromLTRB(
+            20, 20, 20, 20 + MediaQuery.of(ctx).viewInsets.bottom),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('What\'s your objection?',
+                style: Theme.of(context)
+                    .textTheme
+                    .titleMedium
+                    ?.copyWith(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              decoration: const InputDecoration(
+                hintText: 'e.g. "I didn\'t order the Prawn Masala"',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: () async {
+                Navigator.pop(ctx);
+                await ref
+                    .read(groupProvider.notifier)
+                    .recordApproval(messageId, _currentUser, false);
+                // Add objection as a user message and run conflict detection
+                if (controller.text.trim().isNotEmpty) {
+                  final objectionMsg = ChatMessage(
+                    id: '${DateTime.now().millisecondsSinceEpoch}o',
+                    sender: _currentUser,
+                    text: controller.text.trim(),
+                    type: MessageType.userMessage,
+                    createdAt: DateTime.now(),
+                  );
+                  await ref
+                      .read(groupProvider.notifier)
+                      .addMessage(objectionMsg);
+                  await _checkForConflict(controller.text.trim(), splits);
+                }
+              },
+              style: FilledButton.styleFrom(
+                  backgroundColor: cs.error,
+                  minimumSize: const Size.fromHeight(48)),
+              child: const Text('Submit objection'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildResolutionBanner(ChatMessage msg, ColorScheme cs) {
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: cs.primaryContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.check_circle, color: cs.primary, size: 20),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(msg.text,
+                style: TextStyle(
+                    color: cs.onPrimaryContainer,
+                    fontWeight: FontWeight.w500)),
+          ),
+        ],
       ),
     );
   }
@@ -268,16 +447,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
   }
 
-  Widget _buildInputBar(ColorScheme cs) {
+  Widget _buildInputBar(Group group, ColorScheme cs) {
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
       decoration: BoxDecoration(
         color: cs.surface,
         boxShadow: const [
           BoxShadow(
-              color: Colors.black12,
-              blurRadius: 4,
-              offset: Offset(0, -1))
+              color: Colors.black12, blurRadius: 4, offset: Offset(0, -1))
         ],
       ),
       child: Row(
@@ -291,7 +468,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     : 'How to split? (e.g. "Split equally")',
                 border: const OutlineInputBorder(),
               ),
-              onSubmitted: _handleInstruction,
+              onSubmitted: (t) => _handleInstruction(t, group),
             ),
           ),
           const SizedBox(width: 8),
@@ -300,7 +477,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 ? null
                 : () {
                     if (_controller.text.trim().isNotEmpty) {
-                      _handleInstruction(_controller.text);
+                      _handleInstruction(_controller.text, group);
                     }
                   },
             icon: const Icon(Icons.send),
@@ -310,13 +487,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             onLongPressStart: (_) => _startListening(),
             onLongPressEnd: (_) => _stopListening(),
             child: IconButton.filledTonal(
-              onPressed: _isProcessing || !_sttAvailable ? null : _toggleListening,
+              onPressed:
+                  _isProcessing || !_sttAvailable ? null : _toggleListening,
               icon: Icon(_isListening ? Icons.mic : Icons.mic_none),
               tooltip: _sttAvailable ? 'Hold to speak' : 'Voice unavailable',
               style: _isListening
                   ? IconButton.styleFrom(
                       backgroundColor: Theme.of(context).colorScheme.error,
-                      foregroundColor: Theme.of(context).colorScheme.onError,
+                      foregroundColor:
+                          Theme.of(context).colorScheme.onError,
                     )
                   : null,
             ),
@@ -345,9 +524,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             TextPosition(offset: _controller.text.length),
           );
         });
-        if (result.finalResult) {
-          _stopListening();
-        }
+        if (result.finalResult) _stopListening();
       },
       pauseFor: _silenceTimeout,
       listenOptions: SpeechListenOptions(partialResults: true),
@@ -358,12 +535,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     if (!_isListening) return;
     await _stt.stop();
     setState(() => _isListening = false);
-    if (_controller.text.trim().isNotEmpty) {
-      _handleInstruction(_controller.text);
+    final group = ref.read(groupProvider).value;
+    if (_controller.text.trim().isNotEmpty && group != null) {
+      _handleInstruction(_controller.text, group);
     }
   }
 
-  Future<void> _handleInstruction(String text) async {
+  Future<void> _handleInstruction(String text, Group group) async {
     if (text.trim().isEmpty) return;
     _controller.clear();
 
@@ -374,50 +552,58 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       type: MessageType.userMessage,
       createdAt: DateTime.now(),
     );
-
-    setState(() {
-      _group = _group.copyWith(messages: [..._group.messages, userMsg]);
-      _isProcessing = true;
-    });
+    await ref.read(groupProvider.notifier).addMessage(userMsg);
+    setState(() => _isProcessing = true);
     _scrollToBottom();
 
     try {
       await ref.read(splitProvider.notifier).applySplitInstruction(
             instruction: text,
-            members: _group.members,
+            members: group.members,
             currentUser: _currentUser,
           );
 
       final splitState = ref.read(splitProvider).valueOrNull;
       if (splitState != null && splitState.splits.isNotEmpty) {
-        final explanation = splitState.splitExplanation ?? text;
-        final splitMsg = ChatMessage(
-          id: '${DateTime.now().millisecondsSinceEpoch}s',
-          sender: 'SplitSense',
-          text: explanation,
-          type: MessageType.splitAnnouncement,
-          createdAt: DateTime.now(),
-          splits: splitState.splits,
+        // Find the latest non-finalized bill to attach this split to
+        final activeBill = group.bills.lastWhere(
+          (b) => !b.isFinalized,
+          orElse: () => Bill(
+            id: 'b${DateTime.now().millisecondsSinceEpoch}',
+            restaurantName: splitState.restaurantName,
+            paidBy: group.members.first,
+            items: splitState.billItems,
+            subtotal: splitState.subtotal,
+            gstPercent: splitState.gstPercent,
+            serviceChargePercent: splitState.serviceChargePercent,
+            total: splitState.total,
+            addedAt: DateTime.now(),
+          ),
         );
-        setState(() {
-          _group = _group.copyWith(messages: [..._group.messages, splitMsg]);
-        });
-        _scrollToBottom();
 
-        // Conflict detection
+        // Add bill if it was just created (not already in group)
+        if (!group.bills.any((b) => b.id == activeBill.id)) {
+          await ref.read(groupProvider.notifier).addBill(activeBill);
+        }
+
+        await ref.read(groupProvider.notifier).proposeSplit(
+              activeBill.id,
+              splitState.splits,
+              splitState.splitExplanation ?? text,
+              _currentUser,
+            );
+        _scrollToBottom();
         await _checkForConflict(text, splitState.splits);
       }
     } catch (e) {
       final errMsg = ChatMessage(
         id: '${DateTime.now().millisecondsSinceEpoch}e',
         sender: 'SplitSense',
-        text: 'Could not process split: ${e.toString().split(':').last.trim()}',
+        text: 'Could not process split: ${e.toString().replaceFirst('Exception: ', '')}',
         type: MessageType.userMessage,
         createdAt: DateTime.now(),
       );
-      setState(() {
-        _group = _group.copyWith(messages: [..._group.messages, errMsg]);
-      });
+      await ref.read(groupProvider.notifier).addMessage(errMsg);
     } finally {
       setState(() => _isProcessing = false);
     }
@@ -439,14 +625,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           createdAt: DateTime.now(),
           conflictOptions: result.options,
         );
-        setState(() {
-          _group =
-              _group.copyWith(messages: [..._group.messages, conflictMsg]);
-        });
+        await ref.read(groupProvider.notifier).addMessage(conflictMsg);
         _scrollToBottom();
       }
     } catch (_) {
-      // Conflict detection is best-effort
+      // best-effort
     }
   }
 
@@ -459,9 +642,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       createdAt: DateTime.now(),
       splits: newSplits,
     );
-    setState(() {
-      _group = _group.copyWith(messages: [..._group.messages, resolvedMsg]);
-    });
+    ref.read(groupProvider.notifier).addMessage(resolvedMsg);
     _scrollToBottom();
   }
 

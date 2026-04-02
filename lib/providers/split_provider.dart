@@ -13,6 +13,7 @@ class SplitState {
   final double subtotal;
   final double gstPercent;
   final double serviceChargePercent;
+  final double vatPercent;
   final double total;
   final List<SplitEntry> splits;
   final String? splitExplanation;
@@ -25,6 +26,7 @@ class SplitState {
     required this.subtotal,
     required this.gstPercent,
     required this.serviceChargePercent,
+    this.vatPercent = 0,
     required this.total,
     required this.splits,
     this.splitExplanation,
@@ -38,6 +40,7 @@ class SplitState {
     double? subtotal,
     double? gstPercent,
     double? serviceChargePercent,
+    double? vatPercent,
     double? total,
     List<SplitEntry>? splits,
     String? splitExplanation,
@@ -49,6 +52,7 @@ class SplitState {
     subtotal: subtotal ?? this.subtotal,
     gstPercent: gstPercent ?? this.gstPercent,
     serviceChargePercent: serviceChargePercent ?? this.serviceChargePercent,
+    vatPercent: vatPercent ?? this.vatPercent,
     total: total ?? this.total,
     splits: splits ?? this.splits,
     splitExplanation: splitExplanation ?? this.splitExplanation,
@@ -62,6 +66,7 @@ class SplitState {
     subtotal: 0,
     gstPercent: 0,
     serviceChargePercent: 0,
+    vatPercent: 0,
     total: 0,
     splits: [],
   );
@@ -72,6 +77,7 @@ class SplitState {
     subtotal: SeedData.subtotal,
     gstPercent: SeedData.gstPercent,
     serviceChargePercent: SeedData.serviceChargePercent,
+    vatPercent: 0,
     total: SeedData.totalAmount,
     splits: SeedData.splits,
   );
@@ -80,7 +86,10 @@ class SplitState {
 class SplitNotifier extends AsyncNotifier<SplitState> {
   @override
   Future<SplitState> build() async {
-    dev.log('[SplitProvider] initialised with empty state', name: 'SplitProvider');
+    dev.log(
+      '[SplitProvider] initialised with empty state',
+      name: 'SplitProvider',
+    );
     return SplitState.empty;
   }
 
@@ -95,18 +104,26 @@ class SplitNotifier extends AsyncNotifier<SplitState> {
         'items=${result.items.length} total=${result.total}',
         name: 'SplitProvider',
       );
-      state = AsyncData(SplitState(
-        billItems: result.items,
-        restaurantName: result.restaurant,
-        subtotal: result.subtotal,
-        gstPercent: result.gstPercent,
-        serviceChargePercent: result.serviceChargePercent,
-        total: result.total,
-        splits: [],
-      ));
+      state = AsyncData(
+        SplitState(
+          billItems: result.items,
+          restaurantName: result.restaurant,
+          subtotal: result.subtotal,
+          gstPercent: result.gstPercent,
+          serviceChargePercent: result.serviceChargePercent,
+          vatPercent: result.vatPercent,
+          total: result.total,
+          splits: [],
+        ),
+      );
     } catch (e, st) {
-      dev.log('[SplitProvider] parseBillImage ERROR: $e',
-          name: 'SplitProvider', level: 1000, error: e, stackTrace: st);
+      dev.log(
+        '[SplitProvider] parseBillImage ERROR: $e',
+        name: 'SplitProvider',
+        level: 1000,
+        error: e,
+        stackTrace: st,
+      );
       state = AsyncError(e, st);
       rethrow;
     }
@@ -119,12 +136,18 @@ class SplitNotifier extends AsyncNotifier<SplitState> {
   }) async {
     final current = state.valueOrNull;
     if (current == null) {
-      dev.log('[SplitProvider] applySplitInstruction called with null state — skipping',
-          name: 'SplitProvider', level: 900);
+      dev.log(
+        '[SplitProvider] applySplitInstruction called with null state — skipping',
+        name: 'SplitProvider',
+        level: 900,
+      );
       return;
     }
 
-    dev.log('[SplitProvider] applySplitInstruction: "$instruction"', name: 'SplitProvider');
+    dev.log(
+      '[SplitProvider] applySplitInstruction: "$instruction"',
+      name: 'SplitProvider',
+    );
     state = AsyncData(current.copyWith(isLoading: true, error: null));
 
     try {
@@ -134,24 +157,49 @@ class SplitNotifier extends AsyncNotifier<SplitState> {
         members: members,
         instruction: instruction,
         currentUser: currentUser,
+        subtotal: current.subtotal,
+        gstPercent: current.gstPercent,
+        serviceChargePercent: current.serviceChargePercent,
+        vatPercent: current.vatPercent,
         billTotal: current.total,
       );
-      dev.log('[SplitProvider] split result: ${result.explanation}', name: 'SplitProvider');
-      state = AsyncData(current.copyWith(
-        splits: result.splits,
-        splitExplanation: result.explanation,
-        isLoading: false,
-      ));
+      dev.log(
+        '[SplitProvider] split result: ${result.explanation}',
+        name: 'SplitProvider',
+      );
+      state = AsyncData(
+        current.copyWith(
+          splits: result.splits,
+          splitExplanation: result.explanation,
+          isLoading: false,
+        ),
+      );
     } catch (e, st) {
-      dev.log('[SplitProvider] applySplitInstruction ERROR: $e',
-          name: 'SplitProvider', level: 1000, error: e, stackTrace: st);
-      state = AsyncData(current.copyWith(isLoading: false, error: e.toString()));
+      dev.log(
+        '[SplitProvider] applySplitInstruction ERROR: $e',
+        name: 'SplitProvider',
+        level: 1000,
+        error: e,
+        stackTrace: st,
+      );
+      state = AsyncData(
+        current.copyWith(isLoading: false, error: e.toString()),
+      );
+      rethrow;
     }
   }
 
   void loadSeedBill() {
-    dev.log('[SplitProvider] loading seed bill (Goa Trip)', name: 'SplitProvider');
+    dev.log(
+      '[SplitProvider] loading seed bill (Goa Trip)',
+      name: 'SplitProvider',
+    );
     state = AsyncData(SplitState.seed);
+  }
+
+  void resetForNewBill() {
+    dev.log('[SplitProvider] reset for new bill', name: 'SplitProvider');
+    state = AsyncData(SplitState.empty);
   }
 
   void removeItem(String itemId) {
@@ -160,14 +208,30 @@ class SplitNotifier extends AsyncNotifier<SplitState> {
     dev.log('[SplitProvider] removeItem: $itemId', name: 'SplitProvider');
     final updated = current.billItems.where((i) => i.id != itemId).toList();
     final newSubtotal = updated.fold(0.0, (sum, i) => sum + i.total);
+    final newAlcoholSubtotal = updated.fold(
+      0.0,
+      (sum, i) => i.isAlcohol ? sum + i.total : sum,
+    );
     final newTotal =
-        newSubtotal * (1 + current.gstPercent / 100 + current.serviceChargePercent / 100);
-    state = AsyncData(current.copyWith(
-      billItems: updated,
-      subtotal: newSubtotal,
-      total: double.parse(newTotal.toStringAsFixed(2)),
-    ));
+        newSubtotal *
+            (1 +
+                current.gstPercent / 100 +
+                current.serviceChargePercent / 100) +
+        newAlcoholSubtotal * current.vatPercent / 100;
+    state = AsyncData(
+      current.copyWith(
+        billItems: updated,
+        subtotal: newSubtotal,
+        total: double.parse(newTotal.toStringAsFixed(2)),
+      ),
+    );
+    dev.log(
+      '[SplitProvider] removeItem newTotal=₹${newTotal.toStringAsFixed(2)} (VAT included)',
+      name: 'SplitProvider',
+    );
   }
 }
 
-final splitProvider = AsyncNotifierProvider<SplitNotifier, SplitState>(SplitNotifier.new);
+final splitProvider = AsyncNotifierProvider<SplitNotifier, SplitState>(
+  SplitNotifier.new,
+);

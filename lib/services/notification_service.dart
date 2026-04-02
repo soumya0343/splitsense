@@ -14,6 +14,31 @@ class NotificationService {
     _initialised = true;
   }
 
+  /// Notify a member that someone proposed a split for their approval.
+  static Future<void> sendSplitProposal({
+    required String proposer,
+    required String memberName,
+    required double amount,
+    required String tripName,
+    required String restaurantName,
+  }) async {
+    await _plugin.show(
+      memberName.hashCode ^ 'proposal'.hashCode,
+      '$proposer proposed a split — $restaurantName',
+      '₹${amount.toStringAsFixed(0)} is your share for $tripName. Tap to approve.',
+      const NotificationDetails(
+        android: AndroidNotificationDetails(
+          'splitsense_split',
+          'Split Proposals',
+          channelDescription: 'Notifications when someone proposes a bill split',
+          importance: Importance.high,
+          priority: Priority.high,
+        ),
+        iOS: DarwinNotificationDetails(),
+      ),
+    );
+  }
+
   /// Send a tone-aware nudge based on hours since the bill was created.
   Future<void> sendNudge({
     required String name,

@@ -1,9 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../../core/seed_data.dart';
 import '../../core/extensions.dart';
+import '../../core/seed_data.dart';
 import '../../models/transaction.dart';
+import '../../providers/group_provider.dart';
 import '../../services/upi_service.dart';
 
 class SettleScreen extends ConsumerStatefulWidget {
@@ -14,22 +15,22 @@ class SettleScreen extends ConsumerStatefulWidget {
 }
 
 class _SettleScreenState extends ConsumerState<SettleScreen> {
-  late List<Transaction> _transactions;
+  // Local paid-state overlay — keyed by transaction id
+  final Map<String, bool> _paidOverlay = {};
   final _upi = UpiService();
   bool _showConfetti = false;
 
-  @override
-  void initState() {
-    super.initState();
-    _transactions = SeedData.transactions;
-  }
+  List<Transaction> get _transactions => ref.read(transactionsProvider);
 
-  int get _paidCount => _transactions.where((t) => t.isPaid).length;
-  bool get _allSettled => _transactions.isNotEmpty && _paidCount == _transactions.length;
+  int get _paidCount =>
+      _transactions.where((t) => _paidOverlay[t.id] ?? t.isPaid).length;
+  bool get _allSettled =>
+      _transactions.isNotEmpty && _paidCount == _transactions.length;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final transactions = ref.watch(transactionsProvider);
     return Scaffold(
       appBar: AppBar(
         title: const Text('Settle Up'),
@@ -44,10 +45,10 @@ class _SettleScreenState extends ConsumerState<SettleScreen> {
                     ? _buildAllSettledView(cs)
                     : ListView.separated(
                         padding: const EdgeInsets.all(16),
-                        itemCount: _transactions.length,
+                        itemCount: transactions.length,
                         separatorBuilder: (_, __) => const SizedBox(height: 8),
                         itemBuilder: (ctx, i) => _buildTransactionTile(
-                                _transactions[i], i, cs)
+                                transactions[i], i, cs)
                             .animate()
                             .fadeIn(delay: Duration(milliseconds: i * 80))
                             .slideY(begin: 0.2, duration: 300.ms),
@@ -98,8 +99,9 @@ class _SettleScreenState extends ConsumerState<SettleScreen> {
   }
 
   Widget _buildTransactionTile(Transaction txn, int index, ColorScheme cs) {
+    final isPaid = _paidOverlay[txn.id] ?? txn.isPaid;
     return Card(
-      color: txn.isPaid ? cs.surfaceContainerLow : cs.surface,
+      color: isPaid ? cs.surfaceContainerLow : cs.surface,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Row(
@@ -130,9 +132,9 @@ class _SettleScreenState extends ConsumerState<SettleScreen> {
                         fontWeight: FontWeight.bold,
                         fontSize: 16,
                         color:
-                            txn.isPaid ? cs.onSurfaceVariant : cs.primary)),
+                            isPaid ? cs.onSurfaceVariant : cs.primary)),
                 const SizedBox(height: 4),
-                txn.isPaid
+                isPaid
                     ? Chip(
                         label: const Text('Paid'),
                         backgroundColor: cs.primaryContainer,
@@ -167,11 +169,12 @@ class _SettleScreenState extends ConsumerState<SettleScreen> {
       );
 
   Future<void> _onPayTap(Transaction txn) async {
+    final tripName = ref.read(groupProvider).value?.name ?? SeedData.groupName;
     final launched = await _upi.launchPayment(
       vpa: txn.toVpa,
       recipientName: txn.to,
       amount: txn.amount,
-      tripName: SeedData.groupName,
+      tripName: tripName,
     );
 
     if (!mounted) return;
@@ -192,7 +195,7 @@ class _SettleScreenState extends ConsumerState<SettleScreen> {
                   vpa: txn.toVpa,
                   recipientName: txn.to,
                   amount: txn.amount,
-                  tripName: SeedData.groupName,
+                  tripName: tripName,
                 ),
                 style: const TextStyle(fontSize: 12),
               ),
@@ -244,12 +247,7 @@ class _SettleScreenState extends ConsumerState<SettleScreen> {
   }
 
   void _markPaid(Transaction txn) {
-    setState(() {
-      final idx = _transactions.indexWhere((t) => t.id == txn.id);
-      if (idx != -1) {
-        _transactions[idx] = _transactions[idx].copyWith(isPaid: true);
-      }
-    });
+    setState(() => _paidOverlay[txn.id] = true);
 
     if (_allSettled) {
       setState(() => _showConfetti = true);

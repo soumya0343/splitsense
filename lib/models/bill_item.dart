@@ -4,6 +4,7 @@ class BillItem {
   final int quantity;
   final double unitPrice;
   final double total;
+  final bool isAlcohol;
   List<String> assignedTo;
 
   BillItem({
@@ -12,6 +13,7 @@ class BillItem {
     required this.quantity,
     required this.unitPrice,
     required this.total,
+    this.isAlcohol = false,
     List<String>? assignedTo,
   }) : assignedTo = assignedTo ?? [];
 
@@ -20,6 +22,7 @@ class BillItem {
     int? quantity,
     double? unitPrice,
     double? total,
+    bool? isAlcohol,
     List<String>? assignedTo,
   }) =>
       BillItem(
@@ -28,6 +31,7 @@ class BillItem {
         quantity: quantity ?? this.quantity,
         unitPrice: unitPrice ?? this.unitPrice,
         total: total ?? this.total,
+        isAlcohol: isAlcohol ?? this.isAlcohol,
         assignedTo: assignedTo ?? List.from(this.assignedTo),
       );
 
@@ -37,6 +41,7 @@ class BillItem {
         quantity: (json['quantity'] as num?)?.toInt() ?? 1,
         unitPrice: (json['unit_price'] as num?)?.toDouble() ?? 0.0,
         total: (json['total'] as num?)?.toDouble() ?? 0.0,
+        isAlcohol: json['is_alcohol'] as bool? ?? false,
         assignedTo: (json['assigned_to'] as List<dynamic>?)
                 ?.map((e) => e as String)
                 .toList() ??
@@ -49,6 +54,7 @@ class BillItem {
         'quantity': quantity,
         'unit_price': unitPrice,
         'total': total,
+        'is_alcohol': isAlcohol,
         'assigned_to': assignedTo,
       };
 }

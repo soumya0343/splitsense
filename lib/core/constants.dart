@@ -3,12 +3,15 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 class AppConstants {
   // Gemini API
   static String get geminiApiKey => dotenv.env['GEMINI_API_KEY'] ?? '';
-  static const String geminiModel = 'gemini-2.0-flash';
+  static const String geminiModel = 'gemini-2.5-flash-lite';
 
   // Groq fallback API
   static String get groqApiKey => dotenv.env['GROQ_API_KEY'] ?? '';
+  static String get groqApiKey2 => dotenv.env['GROQ_API_KEY_2'] ?? '';
+  static String get groqApiKey3 => dotenv.env['GROQ_API_KEY_3'] ?? '';
   static const String groqTextModel = 'llama-3.3-70b-versatile';
-  static const String groqVisionModel = 'meta-llama/llama-4-scout-17b-16e-instruct';
+  static const String groqVisionModel =
+      'meta-llama/llama-4-scout-17b-16e-instruct';
 
   // UPI schemes
   static const List<String> upiSchemes = ['upi'];

@@ -7,10 +7,12 @@ class BillPreviewCard extends StatelessWidget {
   final double subtotal;
   final double gstPercent;
   final double serviceChargePercent;
+  final double vatPercent;
   final double total;
   final String restaurantName;
   final void Function(String itemId) onRemove;
   final VoidCallback onSplitTap;
+  final VoidCallback onUploadMore;
 
   const BillPreviewCard({
     super.key,
@@ -18,10 +20,12 @@ class BillPreviewCard extends StatelessWidget {
     required this.subtotal,
     required this.gstPercent,
     required this.serviceChargePercent,
+    this.vatPercent = 0,
     required this.total,
     required this.restaurantName,
     required this.onRemove,
     required this.onSplitTap,
+    required this.onUploadMore,
   });
 
   @override
@@ -54,6 +58,16 @@ class BillPreviewCard extends StatelessWidget {
                             context,
                             'Service (${serviceChargePercent.toStringAsFixed(0)}%)',
                             (subtotal * serviceChargePercent / 100).toRupees()),
+                      if (vatPercent > 0)
+                        _row(
+                            context,
+                            'VAT (${vatPercent.toStringAsFixed(0)}%)',
+                            (items
+                                    .where((i) => i.isAlcohol)
+                                    .fold(0.0, (sum, i) => sum + i.total) *
+                                vatPercent /
+                                100)
+                                .toRupees()),
                       const Divider(height: 16),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -88,13 +102,23 @@ class BillPreviewCard extends StatelessWidget {
           ),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
           child: FilledButton.icon(
             onPressed: onSplitTap,
             icon: const Icon(Icons.people),
             label: const Text('Split this'),
             style: FilledButton.styleFrom(
                 minimumSize: const Size.fromHeight(52)),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+          child: OutlinedButton.icon(
+            onPressed: onUploadMore,
+            icon: const Icon(Icons.add_photo_alternate_outlined),
+            label: const Text('Upload more bills'),
+            style: OutlinedButton.styleFrom(
+                minimumSize: const Size.fromHeight(44)),
           ),
         ),
       ],

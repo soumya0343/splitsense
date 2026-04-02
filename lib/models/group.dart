@@ -1,3 +1,4 @@
+import 'bill_item.dart';
 import 'split_entry.dart';
 
 enum MessageType {
@@ -17,6 +18,9 @@ class ChatMessage {
   final DateTime createdAt;
   final List<SplitEntry>? splits;
   final List<ConflictOption>? conflictOptions;
+  // null map = no approval tracking; null value = pending
+  final Map<String, bool?>? approvals;
+  final String? linkedBillId;
 
   const ChatMessage({
     required this.id,
@@ -26,7 +30,28 @@ class ChatMessage {
     required this.createdAt,
     this.splits,
     this.conflictOptions,
+    this.approvals,
+    this.linkedBillId,
   });
+
+  bool get isFinalized =>
+      approvals != null && approvals!.values.every((v) => v == true);
+
+  ChatMessage copyWith({
+    Map<String, bool?>? approvals,
+    List<ConflictOption>? conflictOptions,
+  }) =>
+      ChatMessage(
+        id: id,
+        sender: sender,
+        text: text,
+        type: type,
+        createdAt: createdAt,
+        splits: splits,
+        conflictOptions: conflictOptions ?? this.conflictOptions,
+        approvals: approvals ?? this.approvals,
+        linkedBillId: linkedBillId,
+      );
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -35,6 +60,9 @@ class ChatMessage {
         'type': type.name,
         'created_at': createdAt.toIso8601String(),
         'splits': splits?.map((s) => s.toJson()).toList(),
+        if (approvals != null)
+          'approvals': approvals!.map((k, v) => MapEntry(k, v)),
+        if (linkedBillId != null) 'linked_bill_id': linkedBillId,
       };
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) => ChatMessage(
@@ -49,8 +77,81 @@ class ChatMessage {
         splits: (json['splits'] as List<dynamic>?)
             ?.map((s) => SplitEntry.fromJson(s as Map<String, dynamic>))
             .toList(),
+        approvals: json['approvals'] != null
+            ? (json['approvals'] as Map<String, dynamic>)
+                .map((k, v) => MapEntry(k, v as bool?))
+            : null,
+        linkedBillId: json['linked_bill_id'] as String?,
       );
 }
+
+// ---------------------------------------------------------------------------
+// Bill — one receipt belonging to a group trip
+// ---------------------------------------------------------------------------
+
+class Bill {
+  final String id;
+  final String restaurantName;
+  final String paidBy; // member who footed the bill
+  final List<BillItem> items;
+  final double subtotal;
+  final double gstPercent;
+  final double serviceChargePercent;
+  final double total;
+  List<SplitEntry> splits;
+  bool isFinalized;
+  final DateTime addedAt;
+
+  Bill({
+    required this.id,
+    required this.restaurantName,
+    required this.paidBy,
+    required this.items,
+    required this.subtotal,
+    required this.gstPercent,
+    required this.serviceChargePercent,
+    required this.total,
+    List<SplitEntry>? splits,
+    this.isFinalized = false,
+    required this.addedAt,
+  }) : splits = splits ?? [];
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'restaurant_name': restaurantName,
+        'paid_by': paidBy,
+        'items': items.map((i) => i.toJson()).toList(),
+        'subtotal': subtotal,
+        'gst_percent': gstPercent,
+        'service_charge_percent': serviceChargePercent,
+        'total': total,
+        'splits': splits.map((s) => s.toJson()).toList(),
+        'is_finalized': isFinalized,
+        'added_at': addedAt.toIso8601String(),
+      };
+
+  factory Bill.fromJson(Map<String, dynamic> json) => Bill(
+        id: json['id'] as String,
+        restaurantName: json['restaurant_name'] as String,
+        paidBy: json['paid_by'] as String,
+        items: (json['items'] as List<dynamic>).map((i) {
+          final m = i as Map<String, dynamic>;
+          return BillItem.fromJson(m, m['id'] as String);
+        }).toList(),
+        subtotal: (json['subtotal'] as num).toDouble(),
+        gstPercent: (json['gst_percent'] as num).toDouble(),
+        serviceChargePercent: (json['service_charge_percent'] as num).toDouble(),
+        total: (json['total'] as num).toDouble(),
+        splits: (json['splits'] as List<dynamic>?)
+                ?.map((s) => SplitEntry.fromJson(s as Map<String, dynamic>))
+                .toList() ??
+            [],
+        isFinalized: json['is_finalized'] as bool? ?? false,
+        addedAt: DateTime.parse(json['added_at'] as String),
+      );
+}
+
+// ---------------------------------------------------------------------------
 
 class ConflictOption {
   final int id;
@@ -69,6 +170,7 @@ class Group {
   final String name;
   final List<String> members;
   final List<ChatMessage> messages;
+  final List<Bill> bills;
   final DateTime createdAt;
   final String? restaurantName;
   bool isSettled;
@@ -78,15 +180,18 @@ class Group {
     required this.name,
     required this.members,
     List<ChatMessage>? messages,
+    List<Bill>? bills,
     required this.createdAt,
     this.restaurantName,
     this.isSettled = false,
-  }) : messages = messages ?? [];
+  })  : messages = messages ?? [],
+        bills = bills ?? [];
 
   Group copyWith({
     String? name,
     List<String>? members,
     List<ChatMessage>? messages,
+    List<Bill>? bills,
     String? restaurantName,
     bool? isSettled,
   }) =>
@@ -95,6 +200,7 @@ class Group {
         name: name ?? this.name,
         members: members ?? List.from(this.members),
         messages: messages ?? List.from(this.messages),
+        bills: bills ?? List.from(this.bills),
         createdAt: createdAt,
         restaurantName: restaurantName ?? this.restaurantName,
         isSettled: isSettled ?? this.isSettled,
@@ -105,6 +211,7 @@ class Group {
         'name': name,
         'members': members,
         'messages': messages.map((m) => m.toJson()).toList(),
+        'bills': bills.map((b) => b.toJson()).toList(),
         'created_at': createdAt.toIso8601String(),
         'restaurant_name': restaurantName,
         'is_settled': isSettled,
@@ -116,6 +223,10 @@ class Group {
         members: (json['members'] as List<dynamic>).map((e) => e as String).toList(),
         messages: (json['messages'] as List<dynamic>?)
                 ?.map((m) => ChatMessage.fromJson(m as Map<String, dynamic>))
+                .toList() ??
+            [],
+        bills: (json['bills'] as List<dynamic>?)
+                ?.map((b) => Bill.fromJson(b as Map<String, dynamic>))
                 .toList() ??
             [],
         createdAt: DateTime.parse(json['created_at'] as String),
