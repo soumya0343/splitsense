@@ -1,3 +1,4 @@
+import 'dart:developer' as dev;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/bill_item.dart';
 import '../models/split_entry.dart';
@@ -78,26 +79,35 @@ class SplitState {
 
 class SplitNotifier extends AsyncNotifier<SplitState> {
   @override
-  Future<SplitState> build() async => SplitState.empty;
+  Future<SplitState> build() async {
+    dev.log('[SplitProvider] initialised with empty state', name: 'SplitProvider');
+    return SplitState.empty;
+  }
 
   Future<void> parseBillImage(String imageBase64) async {
+    dev.log('[SplitProvider] parseBillImage → loading', name: 'SplitProvider');
     state = const AsyncLoading();
     try {
-      final claude = ref.read(claudeServiceProvider);
-      final result = await claude.parseBillImage(imageBase64);
-      state = AsyncData(
-        SplitState(
-          billItems: result.items,
-          restaurantName: result.restaurant,
-          subtotal: result.subtotal,
-          gstPercent: result.gstPercent,
-          serviceChargePercent: result.serviceChargePercent,
-          total: result.total,
-          splits: [],
-        ),
+      final gemini = ref.read(claudeServiceProvider);
+      final result = await gemini.parseBillImage(imageBase64);
+      dev.log(
+        '[SplitProvider] OCR done: restaurant="${result.restaurant}" '
+        'items=${result.items.length} total=${result.total}',
+        name: 'SplitProvider',
       );
-    } catch (e) {
-      state = AsyncError(e, StackTrace.current);
+      state = AsyncData(SplitState(
+        billItems: result.items,
+        restaurantName: result.restaurant,
+        subtotal: result.subtotal,
+        gstPercent: result.gstPercent,
+        serviceChargePercent: result.serviceChargePercent,
+        total: result.total,
+        splits: [],
+      ));
+    } catch (e, st) {
+      dev.log('[SplitProvider] parseBillImage ERROR: $e',
+          name: 'SplitProvider', level: 1000, error: e, stackTrace: st);
+      state = AsyncError(e, st);
       rethrow;
     }
   }
@@ -108,54 +118,56 @@ class SplitNotifier extends AsyncNotifier<SplitState> {
     required String currentUser,
   }) async {
     final current = state.valueOrNull;
-    if (current == null) return;
+    if (current == null) {
+      dev.log('[SplitProvider] applySplitInstruction called with null state — skipping',
+          name: 'SplitProvider', level: 900);
+      return;
+    }
 
+    dev.log('[SplitProvider] applySplitInstruction: "$instruction"', name: 'SplitProvider');
     state = AsyncData(current.copyWith(isLoading: true, error: null));
+
     try {
-      final claude = ref.read(claudeServiceProvider);
-      final result = await claude.parseSplitInstruction(
+      final gemini = ref.read(claudeServiceProvider);
+      final result = await gemini.parseSplitInstruction(
         billItems: current.billItems,
         members: members,
         instruction: instruction,
         currentUser: currentUser,
         billTotal: current.total,
       );
-      state = AsyncData(
-        current.copyWith(
-          splits: result.splits,
-          splitExplanation: result.explanation,
-          isLoading: false,
-        ),
-      );
-    } catch (e) {
-      state = AsyncData(
-        current.copyWith(isLoading: false, error: e.toString()),
-      );
+      dev.log('[SplitProvider] split result: ${result.explanation}', name: 'SplitProvider');
+      state = AsyncData(current.copyWith(
+        splits: result.splits,
+        splitExplanation: result.explanation,
+        isLoading: false,
+      ));
+    } catch (e, st) {
+      dev.log('[SplitProvider] applySplitInstruction ERROR: $e',
+          name: 'SplitProvider', level: 1000, error: e, stackTrace: st);
+      state = AsyncData(current.copyWith(isLoading: false, error: e.toString()));
     }
   }
 
   void loadSeedBill() {
+    dev.log('[SplitProvider] loading seed bill (Goa Trip)', name: 'SplitProvider');
     state = AsyncData(SplitState.seed);
   }
 
   void removeItem(String itemId) {
     final current = state.valueOrNull;
     if (current == null) return;
+    dev.log('[SplitProvider] removeItem: $itemId', name: 'SplitProvider');
     final updated = current.billItems.where((i) => i.id != itemId).toList();
     final newSubtotal = updated.fold(0.0, (sum, i) => sum + i.total);
     final newTotal =
-        newSubtotal *
-        (1 + current.gstPercent / 100 + current.serviceChargePercent / 100);
-    state = AsyncData(
-      current.copyWith(
-        billItems: updated,
-        subtotal: newSubtotal,
-        total: double.parse(newTotal.toStringAsFixed(2)),
-      ),
-    );
+        newSubtotal * (1 + current.gstPercent / 100 + current.serviceChargePercent / 100);
+    state = AsyncData(current.copyWith(
+      billItems: updated,
+      subtotal: newSubtotal,
+      total: double.parse(newTotal.toStringAsFixed(2)),
+    ));
   }
 }
 
-final splitProvider = AsyncNotifierProvider<SplitNotifier, SplitState>(
-  SplitNotifier.new,
-);
+final splitProvider = AsyncNotifierProvider<SplitNotifier, SplitState>(SplitNotifier.new);

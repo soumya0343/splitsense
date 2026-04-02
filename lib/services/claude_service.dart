@@ -1,18 +1,21 @@
 import 'dart:convert';
+import 'dart:developer' as dev;
 import 'package:google_generative_ai/google_generative_ai.dart';
+import 'package:http/http.dart' as http;
 import '../core/constants.dart';
 import '../models/bill_item.dart';
 import '../models/split_entry.dart';
 import '../models/group.dart';
 
-/// All AI calls — previously Claude, now Gemini 1.5 Flash.
-/// The class is kept as [ClaudeService] so no provider/import renames are needed.
+/// All AI calls — Gemini 2.0 Flash.
+/// Kept as [ClaudeService] so no provider/import renames are needed.
 class ClaudeService {
   GenerativeModel _model({bool vision = false}) => GenerativeModel(
     model: AppConstants.geminiModel,
     apiKey: AppConstants.geminiApiKey,
     generationConfig: GenerationConfig(
-      responseMimeType: 'application/json',
+      // JSON mode is incompatible with image inputs.
+      responseMimeType: vision ? null : 'application/json',
       temperature: 0.1,
     ),
   );
@@ -28,46 +31,161 @@ class ClaudeService {
   }) async {
     final apiKey = AppConstants.geminiApiKey;
     if (apiKey.isEmpty) {
+      dev.log('[Gemini] ERROR: API key is empty — check GEMINI_API_KEY in .env',
+          name: 'GeminiService', level: 1000);
       throw Exception(
-        'Gemini API key is not configured. Please add GEMINI_API_KEY to your .env file.',
+        'Gemini API key not configured. Add GEMINI_API_KEY to your .env file.',
       );
     }
+
+    final callType = imagePart != null ? 'vision' : 'text';
+    dev.log(
+      '[Gemini] → $callType call | model=${AppConstants.geminiModel} | '
+      'promptLen=${prompt.length} | imageBytes=${imagePart?.bytes.length ?? 0} | attempt=${retries + 1}',
+      name: 'GeminiService',
+    );
+
+    final sw = Stopwatch()..start();
 
     final parts = <Part>[if (imagePart != null) imagePart, TextPart(prompt)];
 
     try {
-      final response = await _model(
-        vision: imagePart != null,
-      ).generateContent([Content.multi(parts)]);
+      final response = await _model(vision: imagePart != null)
+          .generateContent([Content.multi(parts)]);
+      sw.stop();
+
       final text = response.text;
+      dev.log(
+        '[Gemini] ← OK | elapsed=${sw.elapsedMilliseconds}ms | responseLen=${text?.length ?? 0}',
+        name: 'GeminiService',
+      );
       if (text == null || text.isEmpty) {
+        dev.log('[Gemini] WARNING: empty response body', name: 'GeminiService', level: 900);
         throw Exception('Empty response from Gemini');
       }
+      dev.log('[Gemini] response preview: ${text.substring(0, text.length.clamp(0, 200))}',
+          name: 'GeminiService');
       return text;
-    } catch (e) {
-      if (retries < AppConstants.apiMaxRetries) {
-        await Future.delayed(Duration(milliseconds: 500 * (retries + 1)));
+    } catch (e, st) {
+      sw.stop();
+      final errorMsg = e.toString();
+      dev.log(
+        '[Gemini] ✗ error after ${sw.elapsedMilliseconds}ms: $errorMsg',
+        name: 'GeminiService',
+        level: 1000,
+        error: e,
+        stackTrace: st,
+      );
+
+      // Do NOT retry on quota / auth errors — retrying wastes quota and time.
+      final isHardError = errorMsg.contains('quota') ||
+          errorMsg.contains('RESOURCE_EXHAUSTED') ||
+          errorMsg.contains('API key') ||
+          errorMsg.contains('PERMISSION_DENIED') ||
+          errorMsg.contains('INVALID_ARGUMENT');
+
+      if (!isHardError && retries < AppConstants.apiMaxRetries) {
+        final delay = Duration(milliseconds: 600 * (retries + 1));
+        dev.log('[Gemini] retrying in ${delay.inMilliseconds}ms (attempt ${retries + 2})',
+            name: 'GeminiService');
+        await Future.delayed(delay);
         return _generate(prompt, imagePart: imagePart, retries: retries + 1);
       }
-      rethrow;
+
+      if (errorMsg.contains('quota') || errorMsg.contains('RESOURCE_EXHAUSTED')) {
+        dev.log('[Gemini] quota exceeded — falling back to Groq', name: 'GeminiService');
+        return _generateGroq(prompt, imagePart: imagePart);
+      } else if (errorMsg.contains('API key') || errorMsg.contains('PERMISSION_DENIED')) {
+        throw Exception(
+          'Invalid Gemini API key. Check GEMINI_API_KEY in your .env file.',
+        );
+      } else if (errorMsg.contains('network') || errorMsg.contains('SocketException')) {
+        throw Exception('Network error. Check your internet connection.');
+      }
+      throw Exception('Gemini error: $errorMsg');
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Groq fallback
+  // ---------------------------------------------------------------------------
+
+  Future<String> _generateGroq(String prompt, {DataPart? imagePart}) async {
+    final apiKey = AppConstants.groqApiKey;
+    if (apiKey.isEmpty) {
+      throw Exception('Groq API key not configured. Add GROQ_API_KEY to your .env file.');
+    }
+
+    final isVision = imagePart != null;
+    final model = isVision ? AppConstants.groqVisionModel : AppConstants.groqTextModel;
+
+    dev.log('[Groq] → ${isVision ? "vision" : "text"} call | model=$model | promptLen=${prompt.length}',
+        name: 'GeminiService');
+
+    final sw = Stopwatch()..start();
+
+    final List<Map<String, dynamic>> contentParts = [
+      if (isVision)
+        {
+          'type': 'image_url',
+          'image_url': {'url': 'data:image/jpeg;base64,${base64Encode(imagePart.bytes)}'},
+        },
+      {'type': 'text', 'text': prompt},
+    ];
+
+    final requestBody = <String, dynamic>{
+      'model': model,
+      'messages': [
+        {'role': 'user', 'content': contentParts},
+      ],
+      'temperature': 0.1,
+      if (!isVision) 'response_format': {'type': 'json_object'},
+    };
+
+    final response = await http.post(
+      Uri.parse('https://api.groq.com/openai/v1/chat/completions'),
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $apiKey',
+      },
+      body: jsonEncode(requestBody),
+    ).timeout(const Duration(seconds: 30));
+
+    sw.stop();
+
+    if (response.statusCode != 200) {
+      dev.log('[Groq] ✗ HTTP ${response.statusCode}: ${response.body}',
+          name: 'GeminiService', level: 1000);
+      final errJson = jsonDecode(response.body) as Map<String, dynamic>?;
+      final errMsg = (errJson?['error'] as Map<String, dynamic>?)?['message'] as String?
+          ?? 'HTTP ${response.statusCode}';
+      throw Exception('Groq error: $errMsg');
+    }
+
+    final json = jsonDecode(response.body) as Map<String, dynamic>;
+    final text = (json['choices'] as List<dynamic>).first['message']['content'] as String;
+
+    dev.log('[Groq] ← OK | elapsed=${sw.elapsedMilliseconds}ms | responseLen=${text.length}',
+        name: 'GeminiService');
+
+    return text;
   }
 
   // ---------------------------------------------------------------------------
   // OCR — parse bill image
   // ---------------------------------------------------------------------------
 
-  Future<
-    ({
-      String restaurant,
-      List<BillItem> items,
-      double subtotal,
-      double gstPercent,
-      double serviceChargePercent,
-      double total,
-    })
-  >
-  parseBillImage(String imageBase64) async {
+  Future<({
+    String restaurant,
+    List<BillItem> items,
+    double subtotal,
+    double gstPercent,
+    double serviceChargePercent,
+    double total,
+  })> parseBillImage(String imageBase64) async {
+    dev.log('[OCR] starting bill parse | base64Len=${imageBase64.length}',
+        name: 'GeminiService');
+
     const prompt = '''
 You are a bill parsing assistant. Extract all line items from this restaurant bill image.
 Return ONLY valid JSON in this exact format, no other text:
@@ -85,17 +203,22 @@ If a field is not visible, use null. Currency in INR.
 ''';
 
     final imageBytes = base64Decode(imageBase64);
+    dev.log('[OCR] decoded image size: ${imageBytes.length} bytes', name: 'GeminiService');
     final imagePart = DataPart('image/jpeg', imageBytes);
 
     String raw = await _generate(prompt, imagePart: imagePart);
     raw = _extractJson(raw);
+    dev.log('[OCR] extracted JSON (first 300): ${raw.substring(0, raw.length.clamp(0, 300))}',
+        name: 'GeminiService');
 
     late Map<String, dynamic> json;
     try {
       json = jsonDecode(raw) as Map<String, dynamic>;
-    } catch (_) {
+    } catch (e) {
+      dev.log('[OCR] JSON decode failed ($e), retrying with stricter prompt',
+          name: 'GeminiService', level: 900);
       raw = await _generate(
-        '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.',
+        '$prompt\nIMPORTANT: Return ONLY the JSON object, absolutely nothing else.',
         imagePart: imagePart,
       );
       raw = _extractJson(raw);
@@ -106,19 +229,17 @@ If a field is not visible, use null. Currency in INR.
     final items = itemsJson
         .asMap()
         .entries
-        .map(
-          (e) =>
-              BillItem.fromJson(e.value as Map<String, dynamic>, 'i${e.key}'),
-        )
+        .map((e) => BillItem.fromJson(e.value as Map<String, dynamic>, 'i${e.key}'))
         .toList();
+
+    dev.log('[OCR] parsed ${items.length} items, total=${json['total']}', name: 'GeminiService');
 
     return (
       restaurant: json['restaurant'] as String? ?? 'Restaurant',
       items: items,
       subtotal: (json['subtotal'] as num?)?.toDouble() ?? 0.0,
       gstPercent: (json['gst_percent'] as num?)?.toDouble() ?? 0.0,
-      serviceChargePercent:
-          (json['service_charge_percent'] as num?)?.toDouble() ?? 0.0,
+      serviceChargePercent: (json['service_charge_percent'] as num?)?.toDouble() ?? 0.0,
       total: (json['total'] as num?)?.toDouble() ?? 0.0,
     );
   }
@@ -127,19 +248,20 @@ If a field is not visible, use null. Currency in INR.
   // NL Split Engine
   // ---------------------------------------------------------------------------
 
-  Future<({List<SplitEntry> splits, String explanation})>
-  parseSplitInstruction({
+  Future<({List<SplitEntry> splits, String explanation})> parseSplitInstruction({
     required List<BillItem> billItems,
     required List<String> members,
     required String instruction,
     required String currentUser,
     required double billTotal,
   }) async {
+    dev.log('[NLSplit] instruction="$instruction" members=$members total=$billTotal',
+        name: 'GeminiService');
+
     final billJson = jsonEncode(billItems.map((i) => i.toJson()).toList());
     final membersStr = members.join(', ');
 
-    final prompt =
-        '''
+    final prompt = '''
 You are a bill-splitting assistant. Given a restaurant bill and a split instruction, return per-person amounts.
 
 Bill items: $billJson
@@ -163,44 +285,52 @@ Amounts must sum to ${billTotal.toStringAsFixed(2)}. Round to 2 decimal places.
     late Map<String, dynamic> json;
     try {
       json = jsonDecode(raw) as Map<String, dynamic>;
-    } catch (_) {
+    } catch (e) {
+      dev.log('[NLSplit] JSON decode failed ($e), retrying', name: 'GeminiService', level: 900);
       raw = await _generate(
-        '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.',
-      );
+          '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.');
       raw = _extractJson(raw);
       json = jsonDecode(raw) as Map<String, dynamic>;
     }
 
     final splitsJson = json['splits'] as List<dynamic>;
-    final splits = splitsJson
-        .map((s) => SplitEntry.fromJson(s as Map<String, dynamic>))
-        .toList();
+    final splits =
+        splitsJson.map((s) => SplitEntry.fromJson(s as Map<String, dynamic>)).toList();
 
     final sum = splits.fold(0.0, (acc, s) => acc + s.amount);
+    dev.log('[NLSplit] splits: ${splits.map((s) => '${s.personName}=₹${s.amount}').join(', ')} | sum=$sum expected=$billTotal',
+        name: 'GeminiService');
+
     if ((sum - billTotal).abs() > 1.0) {
+      dev.log('[NLSplit] WARNING: sum mismatch (got $sum, expected $billTotal)',
+          name: 'GeminiService', level: 900);
       throw Exception(
-        'Split amounts do not sum to bill total (got $sum, expected $billTotal)',
-      );
+          'Split amounts do not sum to bill total (got $sum, expected $billTotal)');
     }
 
-    return (splits: splits, explanation: json['explanation'] as String? ?? '');
+    return (
+      splits: splits,
+      explanation: json['explanation'] as String? ?? '',
+    );
   }
 
   // ---------------------------------------------------------------------------
   // Conflict Detection
   // ---------------------------------------------------------------------------
 
-  Future<
-    ({bool isConflict, String? disputedItem, List<ConflictOption>? options})
-  >
-  detectConflict({
+  Future<({
+    bool isConflict,
+    String? disputedItem,
+    List<ConflictOption>? options,
+  })> detectConflict({
     required String message,
     required List<SplitEntry> currentSplit,
   }) async {
+    dev.log('[Conflict] checking message="$message"', name: 'GeminiService');
+
     final splitJson = jsonEncode(currentSplit.map((s) => s.toJson()).toList());
 
-    final prompt =
-        '''
+    final prompt = '''
 You are monitoring a group chat for bill disputes.
 Latest message: "$message"
 Current split: $splitJson
@@ -224,9 +354,11 @@ Return ONLY valid JSON, no other text.
     raw = _extractJson(raw);
     final json = jsonDecode(raw) as Map<String, dynamic>;
 
-    if (json['is_conflict'] != true) {
-      return (isConflict: false, disputedItem: null, options: null);
-    }
+    final isConflict = json['is_conflict'] == true;
+    dev.log('[Conflict] result: isConflict=$isConflict disputedItem=${json['disputed_item']}',
+        name: 'GeminiService');
+
+    if (!isConflict) return (isConflict: false, disputedItem: null, options: null);
 
     final optionsJson = (json['options'] as List<dynamic>?) ?? [];
     final options = optionsJson.map((o) {
@@ -257,7 +389,11 @@ Return ONLY valid JSON, no other text.
     if (trimmed.startsWith('```')) {
       final start = trimmed.indexOf('\n') + 1;
       final end = trimmed.lastIndexOf('```');
-      if (start > 0 && end > start) return trimmed.substring(start, end).trim();
+      if (start > 0 && end > start) {
+        final extracted = trimmed.substring(start, end).trim();
+        dev.log('[Gemini] stripped markdown fence from response', name: 'GeminiService');
+        return extracted;
+      }
     }
     return trimmed;
   }

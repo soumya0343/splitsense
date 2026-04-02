@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:developer' as dev;
 import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
@@ -80,7 +81,7 @@ class _SnapScreenState extends ConsumerState<SnapScreen> {
       ),
       body: splitAsync.when(
         loading: () => const Center(child: CircularProgressIndicator()),
-        error: (e, _) => _buildError(e.toString()),
+        error: (e, _) => _buildError(e.toString().replaceFirst('Exception: ', '')),
         data: (state) {
           if (state.isLoading) {
             return const Center(
@@ -276,19 +277,17 @@ class _SnapScreenState extends ConsumerState<SnapScreen> {
   // ---------------------------------------------------------------------------
 
   Future<void> _captureFromCamera() async {
-    setState(() {
-      _isScanning = true;
-      _scanError = null;
-    });
+    dev.log('[SnapScreen] captureFromCamera started', name: 'SnapScreen');
+    setState(() { _isScanning = true; _scanError = null; });
     try {
       final file = await _cameraController!.takePicture();
+      dev.log('[SnapScreen] photo captured: ${file.path}', name: 'SnapScreen');
       final base64 = await _compressAndEncode(file.path);
       await ref.read(splitProvider.notifier).parseBillImage(base64);
-    } catch (e) {
-      setState(
-        () =>
-            _scanError = 'Scan failed: ${e.toString().split(':').last.trim()}',
-      );
+    } catch (e, st) {
+      dev.log('[SnapScreen] captureFromCamera ERROR: $e',
+          name: 'SnapScreen', level: 1000, error: e, stackTrace: st);
+      setState(() => _scanError = e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _isScanning = false);
     }
@@ -299,26 +298,22 @@ class _SnapScreenState extends ConsumerState<SnapScreen> {
   // ---------------------------------------------------------------------------
 
   Future<void> _pickFromGallery() async {
-    setState(() {
-      _isScanning = true;
-      _scanError = null;
-    });
+    dev.log('[SnapScreen] pickFromGallery started', name: 'SnapScreen');
+    setState(() { _isScanning = true; _scanError = null; });
     try {
-      final picked = await _picker.pickImage(
-        source: ImageSource.gallery,
-        imageQuality: 90,
-      );
+      final picked = await _picker.pickImage(source: ImageSource.gallery, imageQuality: 90);
       if (picked == null) {
+        dev.log('[SnapScreen] gallery picker cancelled by user', name: 'SnapScreen');
         setState(() => _isScanning = false);
         return;
       }
+      dev.log('[SnapScreen] image picked: ${picked.path}', name: 'SnapScreen');
       final base64 = await _compressAndEncode(picked.path);
       await ref.read(splitProvider.notifier).parseBillImage(base64);
-    } catch (e) {
-      setState(
-        () => _scanError =
-            'Upload failed: ${e.toString().split(':').last.trim()}',
-      );
+    } catch (e, st) {
+      dev.log('[SnapScreen] pickFromGallery ERROR: $e',
+          name: 'SnapScreen', level: 1000, error: e, stackTrace: st);
+      setState(() => _scanError = e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _isScanning = false);
     }
@@ -330,28 +325,26 @@ class _SnapScreenState extends ConsumerState<SnapScreen> {
 
   Future<String> _compressAndEncode(String path) async {
     final file = File(path);
-    if (!await file.exists()) {
-      throw Exception('Image file not found at path: $path');
-    }
+    if (!await file.exists()) throw Exception('Image file not found: $path');
     final bytes = await file.readAsBytes();
-    if (bytes.isEmpty) {
-      throw Exception('Image file is empty');
-    }
+    if (bytes.isEmpty) throw Exception('Image file is empty');
+    dev.log('[SnapScreen] raw image size: ${bytes.length} bytes', name: 'SnapScreen');
+
     final decoded = img.decodeImage(bytes);
     if (decoded == null) throw Exception('Could not decode image');
 
-    final compressed = img.encodeJpg(
-      decoded,
-      quality: AppConstants.imageJpegQuality,
-    );
+    final compressed = img.encodeJpg(decoded, quality: AppConstants.imageJpegQuality);
+    dev.log('[SnapScreen] compressed size: ${compressed.length} bytes '
+        '(limit=${AppConstants.imageMaxSizeBytes})', name: 'SnapScreen');
+
     if (compressed.length > AppConstants.imageMaxSizeBytes) {
       final scale = AppConstants.imageMaxSizeBytes / compressed.length;
-      final resized = img.copyResize(
-        decoded,
-        width: (decoded.width * scale).round(),
-        height: (decoded.height * scale).round(),
-      );
-      return base64Encode(img.encodeJpg(resized, quality: 75));
+      final resized = img.copyResize(decoded,
+          width: (decoded.width * scale).round(),
+          height: (decoded.height * scale).round());
+      final recompressed = img.encodeJpg(resized, quality: 75);
+      dev.log('[SnapScreen] downsampled to ${recompressed.length} bytes', name: 'SnapScreen');
+      return base64Encode(recompressed);
     }
     return base64Encode(compressed);
   }
