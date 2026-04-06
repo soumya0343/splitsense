@@ -195,6 +195,23 @@ class GroupNotifier extends AsyncNotifier<Group> {
     state = AsyncData(SeedData.buildGroup());
   }
 
+  /// Clears chat messages and unfinalized bills when a fresh bill is uploaded.
+  /// Keeps the group name and members — only wipes the conversation slate.
+  /// Called automatically when parseBillImage succeeds and there are no
+  /// finalized bills in the group (i.e. no settled multi-bill session).
+  Future<void> clearForNewBill() async {
+    final current = state.valueOrNull;
+    if (current == null) return;
+    // Keep members, wipe messages + bills
+    final fresh = current.copyWith(
+      messages: [],
+      bills: [],
+      isSettled: false,
+    );
+    state = AsyncData(fresh);
+    await ref.read(storageServiceProvider).saveGroup(fresh);
+  }
+
   double balanceFor(String memberName) {
     final messages = state.valueOrNull?.messages ?? [];
     for (final msg in messages.reversed) {

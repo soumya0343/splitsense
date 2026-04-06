@@ -36,6 +36,18 @@ class _SnapScreenState extends ConsumerState<SnapScreen> {
     _initCamera();
   }
 
+  /// Clears both the split state AND the group chat/bills, then returns to
+  /// the upload view. Called when the user taps "Scan new bill" (X button).
+  Future<void> _startFreshBill() async {
+    // Only clear if no finalized bills (same guard as parseBillImage)
+    final group = ref.read(groupProvider).valueOrNull;
+    final hasFinalizedBills = group?.bills.any((b) => b.isFinalized) ?? false;
+    if (!hasFinalizedBills) {
+      await ref.read(groupProvider.notifier).clearForNewBill();
+    }
+    ref.invalidate(splitProvider);
+  }
+
   Future<void> _initCamera() async {
     try {
       final cameras = await availableCameras();
@@ -75,7 +87,7 @@ class _SnapScreenState extends ConsumerState<SnapScreen> {
             data: (s) => s.billItems.isNotEmpty
                 ? IconButton(
                     icon: const Icon(Icons.close),
-                    onPressed: () => ref.invalidate(splitProvider),
+                    onPressed: _startFreshBill,
                     tooltip: 'Scan new bill',
                   )
                 : const SizedBox.shrink(),
@@ -105,6 +117,7 @@ class _SnapScreenState extends ConsumerState<SnapScreen> {
               ? _buildUploadView()
               : BillPreviewCard(
                   items: state.billItems,
+                  taxLines: state.taxLines,
                   subtotal: state.subtotal,
                   gstPercent: state.gstPercent,
                   serviceChargePercent: state.serviceChargePercent,
@@ -116,6 +129,8 @@ class _SnapScreenState extends ConsumerState<SnapScreen> {
                   onSplitTap: () => _showSplitSheet(state),
                   onUploadMore: () =>
                       ref.read(splitProvider.notifier).resetForNewBill(),
+                  onTotalEdit: (newTotal) =>
+                      ref.read(splitProvider.notifier).updateTotal(newTotal),
                 );
         },
       ),

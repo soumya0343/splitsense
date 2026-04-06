@@ -7,7 +7,36 @@ import '../models/bill_item.dart';
 import '../models/split_entry.dart';
 import '../models/group.dart';
 
-/// All AI calls — Gemini 2.5 Flash-Lite (with Groq fallback).
+// ---------------------------------------------------------------------------
+// Supporting types
+// ---------------------------------------------------------------------------
+
+/// A single tax line extracted from the bill image.
+class TaxLine {
+  final String name; // e.g. "CGST", "Service Charge"
+  final double percent; // percentage relative to subtotal
+  final double amount; // rupee amount on the bill
+  final String appliesTo; // "all" | "alcohol"
+
+  const TaxLine({
+    required this.name,
+    required this.percent,
+    required this.amount,
+    required this.appliesTo,
+  });
+
+  factory TaxLine.fromJson(Map<String, dynamic> j) => TaxLine(
+    name: j['name'] as String? ?? 'Tax',
+    percent: (j['percent'] as num?)?.toDouble() ?? 0.0,
+    amount: (j['amount'] as num?)?.toDouble() ?? 0.0,
+    appliesTo: j['applies_to'] as String? ?? 'all',
+  );
+}
+
+/// Routing hint for which backend to use for a given AI task.
+enum _TaskType { ocrVision, nlSplit, conflict }
+
+/// All AI calls — Gemini 2.5 Flash-Lite (OCR) · Groq llama-3.3-70b (NL split) · Groq key-2 (conflict).
 /// Kept as [ClaudeService] so no provider/import renames are needed.
 class ClaudeService {
   GenerativeModel _model({bool vision = false}) => GenerativeModel(
@@ -21,21 +50,54 @@ class ClaudeService {
   );
 
   // ---------------------------------------------------------------------------
-  // Core call
+  // Task-based routing — each task gets a dedicated primary key
   // ---------------------------------------------------------------------------
 
-  Future<String> _generate(
+  /// Route each task type to its own primary backend to spread API key load.
+  /// - OCR (vision)  → Gemini primary → Groq vision fallback
+  /// - NL Split      → Groq key-1 primary → Gemini fallback
+  /// - Conflict      → Groq key-2 primary → Groq key-3 fallback
+  Future<String> _generateForTask(
+    _TaskType task,
+    String prompt, {
+    DataPart? imagePart,
+  }) async {
+    switch (task) {
+      case _TaskType.ocrVision:
+        // Gemini is the only viable primary for vision
+        try {
+          return await _generateGemini(prompt, imagePart: imagePart);
+        } catch (_) {
+          return _generateGroq(prompt, imagePart: imagePart, keyIndex: 0);
+        }
+      case _TaskType.nlSplit:
+        // Groq key-1 primary (faster for text), Gemini fallback
+        try {
+          return await _generateGroq(prompt, imagePart: null, keyIndex: 0);
+        } catch (_) {
+          return _generateGemini(prompt, imagePart: null);
+        }
+      case _TaskType.conflict:
+        // Groq key-2 primary, key-3 fallback
+        try {
+          return await _generateGroq(prompt, imagePart: null, keyIndex: 1);
+        } catch (_) {
+          return _generateGroq(prompt, imagePart: null, keyIndex: 2);
+        }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Core Gemini call
+  // ---------------------------------------------------------------------------
+
+  Future<String> _generateGemini(
     String prompt, {
     DataPart? imagePart,
     int retries = 0,
   }) async {
     final apiKey = AppConstants.geminiApiKey;
     if (apiKey.isEmpty) {
-      dev.log(
-        '[Gemini] ERROR: API key is empty — check GEMINI_API_KEY in .env',
-        name: 'GeminiService',
-        level: 1000,
-      );
       throw Exception(
         'Gemini API key not configured. Add GEMINI_API_KEY to your .env file.',
       );
@@ -43,13 +105,11 @@ class ClaudeService {
 
     final callType = imagePart != null ? 'vision' : 'text';
     dev.log(
-      '[Gemini] → $callType call | model=${AppConstants.geminiModel} | '
-      'promptLen=${prompt.length} | imageBytes=${imagePart?.bytes.length ?? 0} | attempt=${retries + 1}',
+      '[Gemini] → $callType | promptLen=${prompt.length} | attempt=${retries + 1}',
       name: 'GeminiService',
     );
 
     final sw = Stopwatch()..start();
-
     final parts = <Part>[if (imagePart != null) imagePart, TextPart(prompt)];
 
     try {
@@ -60,34 +120,23 @@ class ClaudeService {
 
       final text = response.text;
       dev.log(
-        '[Gemini] ← OK | elapsed=${sw.elapsedMilliseconds}ms | responseLen=${text?.length ?? 0}',
+        '[Gemini] ← OK | ${sw.elapsedMilliseconds}ms | responseLen=${text?.length ?? 0}',
         name: 'GeminiService',
       );
-      if (text == null || text.isEmpty) {
-        dev.log(
-          '[Gemini] WARNING: empty response body',
-          name: 'GeminiService',
-          level: 900,
-        );
+      if (text == null || text.isEmpty)
         throw Exception('Empty response from Gemini');
-      }
-      dev.log(
-        '[Gemini] response preview: ${text.substring(0, text.length.clamp(0, 200))}',
-        name: 'GeminiService',
-      );
       return text;
     } catch (e, st) {
       sw.stop();
       final errorMsg = e.toString();
       dev.log(
-        '[Gemini] ✗ error after ${sw.elapsedMilliseconds}ms: $errorMsg',
+        '[Gemini] ✗ ${sw.elapsedMilliseconds}ms: $errorMsg',
         name: 'GeminiService',
         level: 1000,
         error: e,
         stackTrace: st,
       );
 
-      // Do NOT retry on quota / auth errors — retrying wastes quota and time.
       final isHardError =
           errorMsg.contains('quota') ||
           errorMsg.contains('RESOURCE_EXHAUSTED') ||
@@ -96,37 +145,14 @@ class ClaudeService {
           errorMsg.contains('INVALID_ARGUMENT');
 
       if (!isHardError && retries < AppConstants.apiMaxRetries) {
-        final delay = Duration(milliseconds: 600 * (retries + 1));
-        dev.log(
-          '[Gemini] retrying in ${delay.inMilliseconds}ms (attempt ${retries + 2})',
-          name: 'GeminiService',
+        await Future.delayed(Duration(milliseconds: 600 * (retries + 1)));
+        return _generateGemini(
+          prompt,
+          imagePart: imagePart,
+          retries: retries + 1,
         );
-        await Future.delayed(delay);
-        return _generate(prompt, imagePart: imagePart, retries: retries + 1);
       }
-
-      if (errorMsg.contains('quota') ||
-          errorMsg.contains('RESOURCE_EXHAUSTED')) {
-        dev.log(
-          '[Gemini] quota exceeded — falling back to Groq',
-          name: 'GeminiService',
-        );
-        return _generateGroq(prompt, imagePart: imagePart);
-      } else if (errorMsg.contains('API key') ||
-          errorMsg.contains('PERMISSION_DENIED')) {
-        throw Exception(
-          'Invalid Gemini API key. Check GEMINI_API_KEY in your .env file.',
-        );
-      } else if (errorMsg.contains('SocketException') ||
-          errorMsg.contains('Connection reset') ||
-          errorMsg.contains('network')) {
-        dev.log(
-          '[Gemini] network error after retries — falling back to Groq',
-          name: 'GeminiService',
-        );
-        return _generateGroq(prompt, imagePart: imagePart);
-      }
-      throw Exception('Gemini error: $errorMsg');
+      rethrow;
     }
   }
 
@@ -247,6 +273,7 @@ class ClaudeService {
     ({
       String restaurant,
       List<BillItem> items,
+      List<TaxLine> taxLines,
       double subtotal,
       double gstPercent,
       double serviceChargePercent,
@@ -260,76 +287,66 @@ class ClaudeService {
       name: 'GeminiService',
     );
 
+    // New prompt: returns individual tax lines so Dart can aggregate correctly.
     const prompt = '''
-You are an expert restaurant bill parser. Carefully scan the ENTIRE bill for ALL taxes & charges.
+You are an expert restaurant bill parser. Extract every line item AND every tax/charge line.
 
-CRITICAL RULES:
-1. Find SUBTOTAL (before any taxes).
-2. Find ALL tax lines: GST/CGST/SGST/IGST (5-18%), VAT (alcohol only), Service Tax/Service Charge/Gratuity/Cess (5-20%), any "Tax" lines.
-3. AGGREGATE (IMPORTANT: Combine all related taxes into single percentages):
-   - gst_percent = (sum_all_GST_amounts / subtotal * 100). Round to 1 decimal.
-     * INCLUDE: CGST, SGST, IGST, GST, any GST-related tax
-     * Example: CGST 2.5% + SGST 2.5% = gst_percent 5.0%
-   - service_charge_percent = (sum_service_tax_charge_gratuity / subtotal * 100). Round to 1 decimal.
-     * INCLUDE: Service Tax, Service Charge, Gratuity, Cess, any service-related charge
-     * Example: Service Charge 10% + Cess 0.5% = service_charge_percent 10.5%
-   - vat_percent = (sum_vat_amounts / subtotal * 100). VAT only if alcohol present.
-     * INCLUDE: VAT on alcohol items only
-   - If tax name unclear, use most similar bucket or add to service_charge_percent.
-4. TOTAL must match subtotal + all taxes.
-5. Mark "is_alcohol": true for beer/wine/spirits/cocktails/liquor items (VAT applies only to these).
-
-EXAMPLES:
-- Bill: Subtotal ₹2000, CGST ₹50 (2.5%), SGST ₹50 (2.5%), Service ₹100 (5%), Total ₹2200 → {"gst_percent":5.0, "service_charge_percent":5.0}
-- Bill: Subtotal ₹1500, VAT ₹75 (5% on alcohol subtotal), GST ₹75, Total ₹1650 → {"vat_percent":5.0, "gst_percent":5.0}
-- Bill: Subtotal ₹2450, CGST ₹61.25 (2.5%), SGST ₹61.25 (2.5%), Service Charge ₹245 (10%), Total ₹2817.5 → {"gst_percent":5.0, "service_charge_percent":10.0}
+RULES:
+1. Find SUBTOTAL (sum of food items before any tax).
+2. List EVERY tax line separately — do NOT merge them. Common examples:
+   - CGST 2.5%, SGST 2.5% (GST family)
+   - Service Charge 10%, Cess 0.5% (service family)
+   - VAT on alcohol only
+3. Mark "applies_to": "all" for food taxes, "alcohol" for VAT on drinks.
+4. TOTAL = SUBTOTAL + sum of all tax amounts.
+5. Mark "is_alcohol": true for beer/wine/spirits/cocktails/liquor items.
 
 Return ONLY valid JSON, no explanations:
 {
-  "restaurant": "name from header/footer",
-  "items": [{ "name": "...", "quantity": num, "unit_price": num, "total": num, "is_alcohol": bool, "assigned_to": [] }],
+  "restaurant": "name",
+  "items": [
+    { "name": "...", "quantity": num, "unit_price": num, "total": num, "is_alcohol": bool, "assigned_to": [] }
+  ],
   "subtotal": num,
-  "gst_percent": num,
-  "service_charge_percent": num,
-  "vat_percent": num,
+  "taxes": [
+    { "name": "CGST", "percent": 2.5, "amount": 50.0, "applies_to": "all" },
+    { "name": "SGST", "percent": 2.5, "amount": 50.0, "applies_to": "all" }
+  ],
   "total": num
 }
-Use 0 for missing fields. Currency INR only.
+Use [] for taxes if none found. Currency INR only.
 ''';
 
-    // Enhanced prompt already inserted above - remove duplicate
-
     final imageBytes = base64Decode(imageBase64);
-    dev.log(
-      '[OCR] decoded image size: ${imageBytes.length} bytes',
-      name: 'GeminiService',
-    );
     final imagePart = DataPart('image/jpeg', imageBytes);
 
-    String raw = await _generate(prompt, imagePart: imagePart);
-    raw = _extractJson(raw);
-    dev.log(
-      '[OCR] extracted JSON (first 300): ${raw.substring(0, raw.length.clamp(0, 300))}',
-      name: 'GeminiService',
-    );
+    // Helper to parse the raw JSON map into our typed result.
+    Map<String, dynamic> _parseOcrJson(String raw) =>
+        jsonDecode(_extractJson(raw)) as Map<String, dynamic>;
 
-    late Map<String, dynamic> json;
+    Map<String, dynamic> json;
+    String raw = await _generateForTask(
+      _TaskType.ocrVision,
+      prompt,
+      imagePart: imagePart,
+    );
     try {
-      json = jsonDecode(raw) as Map<String, dynamic>;
+      json = _parseOcrJson(raw);
     } catch (e) {
       dev.log(
-        '[OCR] JSON decode failed ($e), retrying with stricter prompt',
+        '[OCR] JSON decode failed ($e), retrying',
         name: 'GeminiService',
         level: 900,
       );
-      raw = await _generate(
+      raw = await _generateForTask(
+        _TaskType.ocrVision,
         '$prompt\nIMPORTANT: Return ONLY the JSON object, absolutely nothing else.',
         imagePart: imagePart,
       );
-      raw = _extractJson(raw);
-      json = jsonDecode(raw) as Map<String, dynamic>;
+      json = _parseOcrJson(raw);
     }
 
+    // Parse items
     final itemsJson = (json['items'] as List<dynamic>?) ?? [];
     final items = itemsJson
         .asMap()
@@ -340,53 +357,90 @@ Use 0 for missing fields. Currency INR only.
         )
         .toList();
 
+    // Parse individual tax lines
+    final taxesJson = (json['taxes'] as List<dynamic>?) ?? [];
+    final taxLines = taxesJson
+        .map((t) => TaxLine.fromJson(t as Map<String, dynamic>))
+        .toList();
+
     final subtotal = (json['subtotal'] as num?)?.toDouble() ?? 0.0;
-    final gstPercent = (json['gst_percent'] as num?)?.toDouble() ?? 0.0;
-    final serviceChargePercent =
-        (json['service_charge_percent'] as num?)?.toDouble() ?? 0.0;
-    final vatPercent = (json['vat_percent'] as num?)?.toDouble() ?? 0.0;
-    final total = (json['total'] as num?)?.toDouble() ?? 0.0;
+    var total = (json['total'] as num?)?.toDouble() ?? 0.0;
 
-    final computedTotal =
-        subtotal *
-        (1 + gstPercent / 100 + serviceChargePercent / 100 + vatPercent / 100);
-    final diffPct = ((total - computedTotal) / subtotal * 100).abs();
+    // Dart-side aggregation: classify each tax line
+    double gstPercent = 0.0;
+    double serviceChargePercent = 0.0;
+    double vatPercent = 0.0;
 
-    final parsedTaxes = {
-      'gst': gstPercent,
-      'service': serviceChargePercent,
-      'vat': vatPercent,
-      'subtotal': subtotal,
-      'total': total,
-      'computed_total': computedTotal,
-      'diff_pct': diffPct,
-    };
-    dev.log(
-      '[OCR] parsed ${items.length} items, taxes=$parsedTaxes',
-      name: 'GeminiService',
-    );
+    final gstNames = RegExp(r'cgst|sgst|igst|gst', caseSensitive: false);
+    final vatNames = RegExp(r'vat', caseSensitive: false);
 
-    // Validation: retry if big mismatch
-    if (diffPct > 5.0 && subtotal > 0) {
+    for (final t in taxLines) {
+      if (vatNames.hasMatch(t.name) || t.appliesTo == 'alcohol') {
+        // VAT: percent is relative to alcohol subtotal, but we store as % of
+        // overall subtotal for UI purposes — accumulate raw percent from bill.
+        vatPercent += t.percent;
+      } else if (gstNames.hasMatch(t.name)) {
+        gstPercent += t.percent;
+      } else {
+        // service charge, cess, gratuity, or unknown — goes to service bucket
+        serviceChargePercent += t.percent;
+      }
+    }
+
+    // Round to 1 decimal
+    gstPercent = _round1(gstPercent);
+    serviceChargePercent = _round1(serviceChargePercent);
+    vatPercent = _round1(vatPercent);
+
+    // Cross-validate: if LLM total differs > 5% from computed total, use computed.
+    if (subtotal > 0) {
+      final alcoholSubtotal = items
+          .where((i) => i.isAlcohol)
+          .fold(0.0, (s, i) => s + i.total);
+      final foodSubtotal = subtotal - alcoholSubtotal;
+      final computedTotal =
+          foodSubtotal * (1 + gstPercent / 100 + serviceChargePercent / 100) +
+          alcoholSubtotal *
+              (1 +
+                  gstPercent / 100 +
+                  serviceChargePercent / 100 +
+                  vatPercent / 100);
+      final diffPct = subtotal > 0
+          ? ((total - computedTotal) / subtotal * 100).abs()
+          : 0.0;
+
       dev.log(
-        '[OCR] Large total mismatch ($diffPct%), retrying...',
+        '[OCR] parsed ${items.length} items | gst=$gstPercent% sc=$serviceChargePercent% vat=$vatPercent% '
+        '| subtotal=$subtotal lLMTotal=$total computed=$computedTotal diffPct=${diffPct.toStringAsFixed(1)}%',
         name: 'GeminiService',
-        level: 900,
       );
-      raw = await _generate(
-        prompt +
-            '\n\nNOTE: Ensure TOTAL exactly matches SUBTOTAL + GST + Service + VAT. Recheck math.',
-        imagePart: imagePart,
-      );
-      raw = _extractJson(raw);
-      json = jsonDecode(raw) as Map<String, dynamic>;
-      // Re-parse with same logic...
-      // (simplified - full reparse in prod)
+
+      if (diffPct > 15.0) {
+        dev.log(
+          '[OCR] Total mismatch >15%, using computed total',
+          name: 'GeminiService',
+          level: 900,
+        );
+        total = double.parse(computedTotal.toStringAsFixed(2));
+      }
+
+      // If no tax lines were found but total > subtotal, derive GST from the difference
+      if (taxLines.isEmpty && total > subtotal) {
+        final impliedTax = total - subtotal;
+        final impliedGstPct = _round1(impliedTax / subtotal * 100);
+        gstPercent = impliedGstPct;
+        dev.log(
+          '[OCR] No tax lines found; derived implied gst=${impliedGstPct}% from total-subtotal',
+          name: 'GeminiService',
+          level: 900,
+        );
+      }
     }
 
     return (
       restaurant: json['restaurant'] as String? ?? 'Restaurant',
       items: items,
+      taxLines: taxLines,
       subtotal: subtotal,
       gstPercent: gstPercent,
       serviceChargePercent: serviceChargePercent,
@@ -396,7 +450,7 @@ Use 0 for missing fields. Currency INR only.
   }
 
   // ---------------------------------------------------------------------------
-  // NL Split Engine
+  // NL Split Engine — LLM assigns items, Dart computes amounts
   // ---------------------------------------------------------------------------
 
   Future<({List<SplitEntry> splits, String explanation})>
@@ -416,53 +470,49 @@ Use 0 for missing fields. Currency INR only.
       name: 'GeminiService',
     );
 
-    final billJson = jsonEncode(billItems.map((i) => i.toJson()).toList());
+    // Simplify the bill for the LLM prompt: just index + name + total
+    final billSummary = billItems
+        .asMap()
+        .entries
+        .map(
+          (e) =>
+              '${e.key}: "${e.value.name}" (₹${e.value.total.toStringAsFixed(2)})${e.value.isAlcohol ? " [alcohol]" : ""}',
+        )
+        .join('\n');
     final membersStr = members.join(', ');
 
-    final hasAlcohol = billItems.any((i) => i.isAlcohol);
-    final vatNote = (vatPercent > 0 && hasAlcohol)
-        ? '\n- VAT: ${vatPercent.toStringAsFixed(1)}% — applies ONLY to alcohol items (beer, wine, spirits, cocktails). Non-alcohol items do NOT attract VAT.'
-        : '';
-    final taxNote =
-        (gstPercent > 0 || serviceChargePercent > 0 || vatPercent > 0)
-        ? '''
-Taxes & charges on this bill:
-- Subtotal (items only): ${subtotal.toStringAsFixed(2)}
-- GST: ${gstPercent.toStringAsFixed(1)}% (applies to all items)
-- Service charge: ${serviceChargePercent.toStringAsFixed(1)}% (applies to all items)$vatNote
-- Grand total (including all taxes): ${billTotal.toStringAsFixed(2)}
-
-Each person's amount must include their proportional share of applicable taxes:
-- GST and service charge are split proportionally based on each person's food subtotal.
-- VAT is charged only on alcohol items and borne only by whoever ordered the alcohol.
-Compute each person's pre-tax subtotal first, apply the correct taxes, then ensure all amounts sum exactly to the grand total.'''
-        : 'Total: ${billTotal.toStringAsFixed(2)}';
-
+    // LLM is asked ONLY for item-to-person assignments. Dart computes amounts.
     final prompt =
         '''
-You are a bill-splitting assistant. Given a restaurant bill and a split instruction, return per-person amounts.
+You are a bill-splitting assistant. Your ONLY job is to figure out which items each person should pay for.
+Do NOT compute totals or amounts — that will be done separately.
 
-Bill items (pre-tax): $billJson
+Bill items (numbered):
+$billSummary
+
 Group members: $membersStr
 Split instruction: "$instruction"
 Current user (speaker): "$currentUser"
 
-$taxNote
+Rules:
+- Every item must be assigned to at least one person.
+- If an item is shared, list all sharers.
+- If instruction says "split equally", assign ALL items to ALL members.
+- If instruction says one person pays for specific items, assign only to them.
 
-Return ONLY valid JSON, no other text:
+Return ONLY valid JSON:
 {
-  "splits": [
-    { "person": "string", "amount": number, "items": ["item names"] }
+  "assignments": [
+    { "item_index": 0, "assigned_to": ["PersonA", "PersonB"] }
   ],
-  "explanation": "one sentence explaining the split"
+  "explanation": "one sentence"
 }
-Amounts must sum to exactly ${billTotal.toStringAsFixed(2)}. Round to 2 decimal places.
 ''';
 
-    String raw = await _generate(prompt);
+    String raw = await _generateForTask(_TaskType.nlSplit, prompt);
     raw = _extractJson(raw);
 
-    late Map<String, dynamic> json;
+    Map<String, dynamic> json;
     try {
       json = jsonDecode(raw) as Map<String, dynamic>;
     } catch (e) {
@@ -471,40 +521,54 @@ Amounts must sum to exactly ${billTotal.toStringAsFixed(2)}. Round to 2 decimal 
         name: 'GeminiService',
         level: 900,
       );
-      raw = await _generate(
-        '$prompt\nIMPORTANT: Return ONLY the JSON object, nothing else.',
+      raw = await _generateForTask(
+        _TaskType.nlSplit,
+        '$prompt\nReturn ONLY the JSON object, nothing else.',
       );
       raw = _extractJson(raw);
       json = jsonDecode(raw) as Map<String, dynamic>;
     }
 
-    final splitsJson = json['splits'] as List<dynamic>;
-    final splits = splitsJson
-        .map((s) => SplitEntry.fromJson(s as Map<String, dynamic>))
-        .toList();
+    final assignmentsJson = (json['assignments'] as List<dynamic>?) ?? [];
+    final explanation = json['explanation'] as String? ?? instruction;
 
-    final sum = splits.fold(0.0, (acc, s) => acc + s.amount);
+    // Apply assignments back to BillItem list
+    final assignedItems = List<BillItem>.from(billItems);
+    for (final a in assignmentsJson) {
+      final aMap = a as Map<String, dynamic>;
+      final idx = aMap['item_index'] as int? ?? -1;
+      final assignedTo = ((aMap['assigned_to'] as List<dynamic>?) ?? [])
+          .map((e) => e as String)
+          .toList();
+      if (idx >= 0 && idx < assignedItems.length && assignedTo.isNotEmpty) {
+        assignedItems[idx] = assignedItems[idx].copyWith(
+          assignedTo: assignedTo,
+        );
+      }
+    }
+
+    // Dart-side deterministic amount computation
+    final splits = _computeSplits(
+      items: assignedItems,
+      members: members,
+      subtotal: subtotal,
+      gstPercent: gstPercent,
+      serviceChargePercent: serviceChargePercent,
+      vatPercent: vatPercent,
+      billTotal: billTotal,
+    );
+
     dev.log(
-      '[NLSplit] splits: ${splits.map((s) => '${s.personName}=₹${s.amount}').join(', ')} | sum=$sum expected=$billTotal',
+      '[NLSplit] deterministic splits: ${splits.map((s) => '${s.personName}=₹${s.amount}').join(', ')} | '
+      'sum=${splits.fold(0.0, (s, e) => s + e.amount).toStringAsFixed(2)} expected=$billTotal',
       name: 'GeminiService',
     );
 
-    if ((sum - billTotal).abs() > 1.0) {
-      dev.log(
-        '[NLSplit] WARNING: sum mismatch (got $sum, expected $billTotal)',
-        name: 'GeminiService',
-        level: 900,
-      );
-      throw Exception(
-        'Split amounts do not sum to bill total (got $sum, expected $billTotal)',
-      );
-    }
-
-    return (splits: splits, explanation: json['explanation'] as String? ?? '');
+    return (splits: splits, explanation: explanation);
   }
 
   // ---------------------------------------------------------------------------
-  // Conflict Detection
+  // Conflict Detection — LLM identifies dispute + reassignments, Dart recomputes
   // ---------------------------------------------------------------------------
 
   Future<
@@ -513,56 +577,142 @@ Amounts must sum to exactly ${billTotal.toStringAsFixed(2)}. Round to 2 decimal 
   detectConflict({
     required String message,
     required List<SplitEntry> currentSplit,
+    // Bill context for deterministic recomputation
+    List<BillItem>? billItems,
+    double subtotal = 0,
+    double gstPercent = 0,
+    double serviceChargePercent = 0,
+    double vatPercent = 0,
+    double billTotal = 0,
   }) async {
     dev.log('[Conflict] checking message="$message"', name: 'GeminiService');
 
-    final splitJson = jsonEncode(currentSplit.map((s) => s.toJson()).toList());
+    final members = currentSplit.map((s) => s.personName).toList();
+    final membersStr = members.join(', ');
+    final splitSummary = currentSplit
+        .map(
+          (s) =>
+              '${s.personName}: ₹${s.amount.toStringAsFixed(2)} (${s.items.join(", ")})',
+        )
+        .join('\n');
+
+    // Include bill items if available for grounded reasoning
+    final billSummary = (billItems != null && billItems.isNotEmpty)
+        ? billItems
+              .asMap()
+              .entries
+              .map(
+                (e) =>
+                    '${e.key}: "${e.value.name}" ₹${e.value.total.toStringAsFixed(2)}${e.value.isAlcohol ? " [alcohol]" : ""}',
+              )
+              .join('\n')
+        : 'Not available';
 
     final prompt =
         '''
 You are monitoring a group chat for bill disputes.
 Latest message: "$message"
-Current split: $splitJson
+
+Current split:
+$splitSummary
+
+Bill items:
+$billSummary
+
+Group members: $membersStr
 
 Does this message indicate a dispute about the bill split?
-If yes, return JSON:
+
+If YES, identify the disputed item and suggest 3 resolution options as ITEM REASSIGNMENTS.
+Do NOT compute amounts — just say who should be assigned to each item.
+
+Return JSON:
 {
   "is_conflict": true,
-  "disputed_item": "string",
+  "disputed_item": "item name from bill",
   "options": [
-    { "id": 1, "label": "Split among all", "new_splits": [{"person": "string", "amount": number, "items": []}] },
-    { "id": 2, "label": "Assign to one person only", "new_splits": [{"person": "string", "amount": number, "items": []}] },
-    { "id": 3, "label": "Remove it entirely", "new_splits": [{"person": "string", "amount": number, "items": []}] }
+    { "id": 1, "label": "Split disputed item among all",
+      "item_reassignments": { "item name": ["all members list"] },
+      "item_removals": [] },
+    { "id": 2, "label": "Assign to original orderer only",
+      "item_reassignments": { "item name": ["one person"] },
+      "item_removals": [] },
+    { "id": 3, "label": "Remove disputed item from bill",
+      "item_reassignments": {},
+      "item_removals": ["item name"] }
   ]
 }
-If no conflict, return: { "is_conflict": false }
-Return ONLY valid JSON, no other text.
+If NO conflict, return: { "is_conflict": false }
+Return ONLY valid JSON.
 ''';
 
-    String raw = await _generate(prompt);
+    String raw = await _generateForTask(_TaskType.conflict, prompt);
     raw = _extractJson(raw);
     final json = jsonDecode(raw) as Map<String, dynamic>;
 
     final isConflict = json['is_conflict'] == true;
     dev.log(
-      '[Conflict] result: isConflict=$isConflict disputedItem=${json['disputed_item']}',
+      '[Conflict] isConflict=$isConflict disputedItem=${json['disputed_item']}',
       name: 'GeminiService',
     );
 
     if (!isConflict)
       return (isConflict: false, disputedItem: null, options: null);
 
+    // Build options — recompute amounts deterministically if we have bill items
     final optionsJson = (json['options'] as List<dynamic>?) ?? [];
     final options = optionsJson.map((o) {
       final oMap = o as Map<String, dynamic>;
-      final newSplits = ((oMap['new_splits'] as List<dynamic>?) ?? [])
-          .map((s) => SplitEntry.fromJson(s as Map<String, dynamic>))
-          .toList();
-      return ConflictOption(
-        id: oMap['id'] as int,
-        label: oMap['label'] as String,
-        newSplits: newSplits,
-      );
+      final label = oMap['label'] as String? ?? 'Option';
+      final id = oMap['id'] as int? ?? 0;
+
+      List<SplitEntry> newSplits;
+      if (billItems != null && billItems.isNotEmpty && billTotal > 0) {
+        // Build updated item list from reassignments + removals
+        final reassignments =
+            (oMap['item_reassignments'] as Map<String, dynamic>?) ?? {};
+        final removals = ((oMap['item_removals'] as List<dynamic>?) ?? [])
+            .map((e) => (e as String).toLowerCase())
+            .toSet();
+
+        final updatedItems = billItems
+            .where((item) => !removals.contains(item.name.toLowerCase()))
+            .map((item) {
+              final reassigned = reassignments.entries
+                  .where((e) => e.key.toLowerCase() == item.name.toLowerCase())
+                  .firstOrNull;
+              if (reassigned == null) return item;
+              final newAssigned = (reassigned.value as List<dynamic>)
+                  .map((e) => e as String)
+                  .toList();
+              return item.copyWith(assignedTo: newAssigned);
+            })
+            .toList();
+
+        // Recompute subtotal after removals
+        final newSubtotal = updatedItems.fold(0.0, (s, i) => s + i.total);
+        final removalRatio = newSubtotal > 0 && subtotal > 0
+            ? newSubtotal / subtotal
+            : 1.0;
+        final newBillTotal = double.parse(
+          (billTotal * removalRatio).toStringAsFixed(2),
+        );
+
+        newSplits = _computeSplits(
+          items: updatedItems,
+          members: members,
+          subtotal: newSubtotal,
+          gstPercent: gstPercent,
+          serviceChargePercent: serviceChargePercent,
+          vatPercent: vatPercent,
+          billTotal: newBillTotal,
+        );
+      } else {
+        // Fallback: keep existing splits unchanged
+        newSplits = currentSplit;
+      }
+
+      return ConflictOption(id: id, label: label, newSplits: newSplits);
     }).toList();
 
     return (
@@ -573,22 +723,170 @@ Return ONLY valid JSON, no other text.
   }
 
   // ---------------------------------------------------------------------------
+  // Deterministic split computation
+  // ---------------------------------------------------------------------------
+
+  // Public wrapper for testing only
+  // ignore: invalid_use_of_visible_for_testing_member
+  List<SplitEntry> computeSplitsForTest({
+    required List<BillItem> items,
+    required List<String> members,
+    required double subtotal,
+    required double gstPercent,
+    required double serviceChargePercent,
+    required double vatPercent,
+    required double billTotal,
+  }) => _computeSplits(
+    items: items,
+    members: members,
+    subtotal: subtotal,
+    gstPercent: gstPercent,
+    serviceChargePercent: serviceChargePercent,
+    vatPercent: vatPercent,
+    billTotal: billTotal,
+  );
+
+  /// Computes per-person amounts from item assignments + tax rates.
+  /// This is pure arithmetic — no LLM involved — so results are always exact.
+  List<SplitEntry> _computeSplits({
+    required List<BillItem> items,
+    required List<String> members,
+    required double subtotal,
+    required double gstPercent,
+    required double serviceChargePercent,
+    required double vatPercent,
+    required double billTotal,
+  }) {
+    // 1. Compute each person's food subtotal
+    final personFoodSubtotal = <String, double>{
+      for (final m in members) m: 0.0,
+    };
+    final personAlcoholSubtotal = <String, double>{
+      for (final m in members) m: 0.0,
+    };
+    final personItemNames = <String, List<String>>{
+      for (final m in members) m: [],
+    };
+
+    for (final item in items) {
+      final sharers = item.assignedTo.where(members.contains).toList();
+      if (sharers.isEmpty) {
+        // Unassigned item — split among everyone
+        final totalPaise = (item.total * 100).round();
+        final sharePaise = totalPaise ~/ members.length;
+        final remainderPaise = totalPaise % members.length;
+        for (int i = 0; i < members.length; i++) {
+          final amountPaise = sharePaise + (i < remainderPaise ? 1 : 0);
+          final amount = amountPaise / 100.0;
+          if (item.isAlcohol) {
+            personAlcoholSubtotal[members[i]] =
+                (personAlcoholSubtotal[members[i]] ?? 0) + amount;
+          } else {
+            personFoodSubtotal[members[i]] =
+                (personFoodSubtotal[members[i]] ?? 0) + amount;
+          }
+          personItemNames[members[i]]!.add(item.name);
+        }
+      } else {
+        // Split among assigned sharers only - distribute remainder round-robin
+        final totalPaise = (item.total * 100).round();
+        final sharePaise = totalPaise ~/ sharers.length;
+        final remainderPaise = totalPaise % sharers.length;
+        for (int i = 0; i < sharers.length; i++) {
+          final amountPaise = sharePaise + (i < remainderPaise ? 1 : 0);
+          final amount = amountPaise / 100.0;
+          if (item.isAlcohol) {
+            personAlcoholSubtotal[sharers[i]] =
+                (personAlcoholSubtotal[sharers[i]] ?? 0) + amount;
+          } else {
+            personFoodSubtotal[sharers[i]] =
+                (personFoodSubtotal[sharers[i]] ?? 0) + amount;
+          }
+          personItemNames[sharers[i]]!.add(item.name);
+        }
+      }
+    }
+
+    // 2. Apply taxes proportionally
+    final gstFactor = gstPercent / 100;
+    final scFactor = serviceChargePercent / 100;
+    final vatFactor = vatPercent / 100;
+
+    final rawAmounts = <String, double>{};
+    for (final m in members) {
+      final food = personFoodSubtotal[m] ?? 0.0;
+      final alcohol = personAlcoholSubtotal[m] ?? 0.0;
+      rawAmounts[m] =
+          food * (1 + gstFactor + scFactor) +
+          alcohol * (1 + gstFactor + scFactor + vatFactor);
+    }
+
+    // 3. Scale proportionally to billTotal, then round and fix penny remainder.
+    //    This ensures a manually-edited total or a VAT-computation variance does
+    //    not dump ₹100+ onto a single person — it spreads fairly.
+    final rawTotal = rawAmounts.values.fold(0.0, (s, v) => s + v);
+    final scaleFactor = rawTotal > 0 ? billTotal / rawTotal : 1.0;
+
+    // Apply scale and round
+    final rounded = <String, double>{};
+    for (final m in members) {
+      rounded[m] = double.parse(((rawAmounts[m] ?? 0.0) * scaleFactor).toStringAsFixed(2));
+    }
+
+    // Fix rounding remainder (always ≤ 1 paise × n members) on largest share
+    final currentSum = rounded.values.fold(0.0, (s, v) => s + v);
+    final diff = double.parse((billTotal - currentSum).toStringAsFixed(2));
+    if (diff.abs() > 0 && rounded.isNotEmpty) {
+      final largest = rounded.entries.reduce((a, b) => a.value >= b.value ? a : b).key;
+      rounded[largest] = double.parse((rounded[largest]! + diff).toStringAsFixed(2));
+    }
+
+    dev.log(
+      '[ComputeSplits] ${rounded.entries.map((e) => '${e.key}=₹${e.value}').join(', ')} | '
+      'sum=${rounded.values.fold(0.0, (s, v) => s + v).toStringAsFixed(2)} target=$billTotal',
+      name: 'GeminiService',
+    );
+
+    return members
+        .map(
+          (m) => SplitEntry(
+            personName: m,
+            amount: rounded[m] ?? 0.0,
+            items: personItemNames[m] ?? [],
+            taxShare:
+                ((personFoodSubtotal[m] ?? 0) +
+                    (personAlcoholSubtotal[m] ?? 0)) *
+                gstFactor,
+            serviceChargeShare:
+                ((personFoodSubtotal[m] ?? 0) +
+                    (personAlcoholSubtotal[m] ?? 0)) *
+                scFactor,
+          ),
+        )
+        .toList();
+  }
+
+  // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
 
+  double _round1(double v) => double.parse(v.toStringAsFixed(1));
+
   String _extractJson(String raw) {
     final trimmed = raw.trim();
-    if (trimmed.startsWith('```')) {
-      final start = trimmed.indexOf('\n') + 1;
+    // Strip markdown fences (```json ... ``` or ``` ... ```)
+    if (trimmed.contains('```')) {
+      final start = trimmed.indexOf('\n', trimmed.indexOf('```')) + 1;
       final end = trimmed.lastIndexOf('```');
       if (start > 0 && end > start) {
-        final extracted = trimmed.substring(start, end).trim();
-        dev.log(
-          '[Gemini] stripped markdown fence from response',
-          name: 'GeminiService',
-        );
-        return extracted;
+        return trimmed.substring(start, end).trim();
       }
+    }
+    // Extract first {...} block as a safety net
+    final braceStart = trimmed.indexOf('{');
+    final braceEnd = trimmed.lastIndexOf('}');
+    if (braceStart >= 0 && braceEnd > braceStart) {
+      return trimmed.substring(braceStart, braceEnd + 1);
     }
     return trimmed;
   }

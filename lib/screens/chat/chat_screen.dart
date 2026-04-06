@@ -613,8 +613,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       String userMessage, List<SplitEntry> splits) async {
     try {
       final claude = ref.read(claudeServiceProvider);
+      // Pass bill context so conflict options are recomputed deterministically
+      final splitState = ref.read(splitProvider).valueOrNull;
       final result = await claude.detectConflict(
-          message: userMessage, currentSplit: splits);
+        message: userMessage,
+        currentSplit: splits,
+        billItems: splitState?.billItems,
+        subtotal: splitState?.subtotal ?? 0,
+        gstPercent: splitState?.gstPercent ?? 0,
+        serviceChargePercent: splitState?.serviceChargePercent ?? 0,
+        vatPercent: splitState?.vatPercent ?? 0,
+        billTotal: splitState?.total ?? 0,
+      );
       if (result.isConflict && result.options != null) {
         final conflictMsg = ChatMessage(
           id: '${DateTime.now().millisecondsSinceEpoch}c',
@@ -634,10 +644,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 
   void _applyConflictResolution(List<SplitEntry> newSplits) {
+    // Validate: new splits should have a non-zero sum
+    final sum = newSplits.fold(0.0, (s, e) => s + e.amount);
+    if (sum <= 0) return; // discard empty/invalid resolution
+
     final resolvedMsg = ChatMessage(
       id: '${DateTime.now().millisecondsSinceEpoch}r',
       sender: 'SplitSense',
-      text: 'Split updated based on resolution.',
+      text: 'Split updated — new total: ₹${sum.toStringAsFixed(2)}.',
       type: MessageType.splitAnnouncement,
       createdAt: DateTime.now(),
       splits: newSplits,
